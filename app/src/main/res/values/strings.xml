@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="volume_label">Mono volume</string>
+    <string name="volume_desc">Replaces the volume popup with Mono\'s black and white panel that shows the level in dB. It only reads the volume keys.</string>
+</resources>
