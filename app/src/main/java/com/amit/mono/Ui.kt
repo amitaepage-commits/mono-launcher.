@@ -187,7 +187,8 @@ class AnalogClock(ctx: Context) : View(ctx) {
                 cx + ((r - 3 * d) * sin(a)).toFloat(), cy - ((r - 3 * d) * cos(a)).toFloat(), p
             )
         }
-        val cal = Calendar.getInstance().apply { timeInMillis = time }
+        val t = time
+        val cal = Calendar.getInstance().apply { timeInMillis = t }
         val mins = cal.get(Calendar.MINUTE) + cal.get(Calendar.SECOND) / 60.0
         val hours = cal.get(Calendar.HOUR) + mins / 60.0
         p.color = Color.WHITE
