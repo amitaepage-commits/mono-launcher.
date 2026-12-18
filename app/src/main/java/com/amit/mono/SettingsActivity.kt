@@ -137,7 +137,7 @@ class SettingsActivity : Activity() {
         perm("Location", "For the temperature", Mono.hasLocation(this)) { askLocation() }
         if (Build.VERSION.SDK_INT >= 33) perm("Notifications", "For \"time's up\"", Mono.hasPostNotif(this)) { askPostNotif() }
 
-        col.addView(ui.tv("MONO 1.1", 10f, ui.dark).apply { letterSpacing = 0.25f }, lp(top = 40))
+        col.addView(ui.tv("MONO 1.2", 10f, ui.dark).apply { letterSpacing = 0.25f }, lp(top = 40))
         scroll.post { scroll.scrollTo(0, scrollY) }
     }
 

@@ -90,6 +90,11 @@ class VolumeService : AccessibilityService() {
     private var dndAnimating = false
     private var slideAnim: ValueAnimator? = null
     private var backdropAnim: ValueAnimator? = null
+    private var scrim: View? = null
+
+    /** Darker when Android can't blur behind the panel. */
+    private fun scrimMax(): Float =
+        if (Build.VERSION.SDK_INT >= 31 && wm.isCrossWindowBlurEnabled) 0.45f else 0.7f
 
     private val offX get() = -dp(60)
 
@@ -180,8 +185,10 @@ class VolumeService : AccessibilityService() {
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            // Level with the volume keys, which sit in the upper part of the right edge.
+            gravity = Gravity.END or Gravity.TOP
             x = offX
+            y = (resources.displayMetrics.heightPixels * 0.27f).roundToInt() - dp(81)
         }
         wm.addView(root, lp)
         panel = root
@@ -218,6 +225,11 @@ class VolumeService : AccessibilityService() {
             clipChildren = false
             setOnClickListener { removePanel() }
         }
+        // Black layer that fades in behind the bars, so the labels stay readable
+        // even where Android doesn't blur what's behind the window.
+        val sc = View(this).apply { setBackgroundColor(Color.BLACK); alpha = 0f }
+        root.addView(sc, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        scrim = sc
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
@@ -359,8 +371,9 @@ class VolumeService : AccessibilityService() {
             interpolator = DecelerateInterpolator()
             addUpdateListener {
                 val f = it.animatedValue as Float
-                lp.dimAmount = 0.5f * f
-                if (Build.VERSION.SDK_INT >= 31) lp.blurBehindRadius = (dp(30) * f).roundToInt()
+                lp.dimAmount = 0.35f * f
+                scrim?.alpha = scrimMax() * f
+                if (Build.VERSION.SDK_INT >= 31) lp.blurBehindRadius = (dp(40) * f).roundToInt()
                 try { wm.updateViewLayout(v, lp) } catch (_: Exception) {}
             }
             addListener(object : AnimatorListenerAdapter() {
@@ -484,6 +497,7 @@ class VolumeService : AccessibilityService() {
         panelLp = null
         compactRoot = null
         content = null
+        scrim = null
         mediaLabel = null
         dndText = null
         dndPill = null
