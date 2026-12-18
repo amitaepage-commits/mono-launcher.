@@ -12,15 +12,39 @@ jobs:
       - uses: android-actions/setup-android@v3
         with:
           packages: 'platform-tools'
-      - run: chmod +x gradlew && ./gradlew assembleDebug --stacktrace
+      # The signing key lives only in this repo's private Actions cache, so every
+      # build is signed with the same key and installs over the previous version.
+      - name: Restore signing key
+        id: key
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/mono-signing.jks
+          key: mono-signing-key-v1
+      - name: Create signing key (first build only)
+        if: steps.key.outputs.cache-hit != 'true'
+        run: |
+          keytool -genkeypair -keystore "$RUNNER_TEMP/mono-signing.jks" -alias mono -keyalg RSA -keysize 2048 \
+            -validity 10000 -storepass monomono -keypass monomono -dname "CN=Mono"
+      - name: Save signing key
+        if: steps.key.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/mono-signing.jks
+          key: mono-signing-key-v1
+      - name: Build
+        env:
+          MONO_KEYSTORE: ${{ runner.temp }}/mono-signing.jks
+          MONO_KS_PASS: monomono
+        run: chmod +x gradlew && ./gradlew assembleRelease --stacktrace
       - uses: actions/upload-artifact@v4
         with:
           name: Mono-apk
-          path: app/build/outputs/apk/debug/*.apk
+          path: app/build/outputs/apk/release/*.apk
       - name: APK checksum
         run: |
-          ls -la app/build/outputs/apk/debug/
-          sha256sum app/build/outputs/apk/debug/app-debug.apk
+          ls -la app/build/outputs/apk/release/
+          keytool -printcert -jarfile app/build/outputs/apk/release/app-release.apk | grep -i sha256 || true
+          sha256sum app/build/outputs/apk/release/app-release.apk
           echo "APK_B64_BEGIN"
-          base64 -w 100 app/build/outputs/apk/debug/app-debug.apk
+          base64 -w 100 app/build/outputs/apk/release/app-release.apk
           echo "APK_B64_END"

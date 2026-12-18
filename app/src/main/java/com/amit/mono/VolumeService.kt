@@ -102,10 +102,22 @@ class VolumeService : AccessibilityService() {
         am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        guard = SocialGuard(this).also { it.start() }
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+    private var guard: SocialGuard? = null
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event != null) guard?.onEvent(event)
+    }
+
     override fun onInterrupt() {}
+
+    override fun onDestroy() {
+        guard?.destroy()
+        guard = null
+        super.onDestroy()
+    }
 
     override fun onKeyEvent(event: KeyEvent): Boolean {
         val code = event.keyCode

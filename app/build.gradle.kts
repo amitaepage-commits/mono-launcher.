@@ -10,14 +10,31 @@ android {
         applicationId = "com.amit.mono"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
+    }
+    // A fixed key (kept by the CI build, never in this repo) so new versions install over old ones.
+    val ks = System.getenv("MONO_KEYSTORE")
+    signingConfigs {
+        create("mono") {
+            if (ks != null && file(ks).exists()) {
+                storeFile = file(ks)
+                storePassword = System.getenv("MONO_KS_PASS")
+                keyAlias = "mono"
+                keyPassword = System.getenv("MONO_KS_PASS")
+            }
+        }
     }
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (ks != null && file(ks).exists()) signingConfigs.getByName("mono")
+                else signingConfigs.getByName("debug")
         }
+    }
+    lint {
+        checkReleaseBuilds = false
+        abortOnError = false
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

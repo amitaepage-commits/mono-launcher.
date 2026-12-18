@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -11,12 +12,24 @@ import android.content.SharedPreferences
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
+import android.media.MediaMetadata
+import android.media.session.MediaController
+import android.media.session.MediaSessionManager
+import android.media.session.PlaybackState
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.provider.AlarmClock
+import android.provider.MediaStore
 import android.provider.Settings
 import android.text.Editable
+import android.text.TextUtils
 import android.text.TextWatcher
 import android.view.GestureDetector
 import android.view.Gravity
@@ -32,10 +45,14 @@ import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.TextView
 import android.widget.Toast
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 class MainActivity : Activity() {
 
@@ -48,10 +65,12 @@ class MainActivity : Activity() {
 
     private lateinit var prefs: SharedPreferences
     private lateinit var root: FrameLayout
-    private lateinit var home: LinearLayout
+    private lateinit var home: FrameLayout
     private lateinit var drawer: LinearLayout
     private lateinit var clock: TextView
+    private lateinit var analog: AnalogClock
     private lateinit var date: TextView
+    private lateinit var quote: TextView
     private lateinit var favBox: LinearLayout
     private lateinit var search: EditText
     private lateinit var list: ListView
@@ -60,6 +79,8 @@ class MainActivity : Activity() {
 
     private var apps = listOf<App>()
     private var filtered = listOf<App>()
+    private val handler = Handler(Looper.getMainLooper())
+    private var resumed = false
 
     private val tick = object : BroadcastReceiver() {
         override fun onReceive(c: Context?, i: Intent?) = updateClock()
@@ -87,13 +108,22 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        resumed = true
         registerReceiver(tick, IntentFilter(Intent.ACTION_TIME_TICK))
+        applySettings()
         updateClock()
+        refreshWeather()
+        handler.postDelayed(weatherLoop, 5 * 60_000L)
+        startMusic()
+        askNotificationsOnce()
     }
 
     override fun onPause() {
         super.onPause()
+        resumed = false
         try { unregisterReceiver(tick) } catch (_: Exception) {}
+        handler.removeCallbacks(weatherLoop)
+        stopMusic()
     }
 
     override fun onStop() {
@@ -103,6 +133,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         try { unregisterReceiver(pkgChange) } catch (_: Exception) {}
+        handler.removeCallbacksAndMessages(null)
         super.onDestroy()
     }
 
@@ -145,25 +176,45 @@ class MainActivity : Activity() {
         }
 
         // Home
-        home = LinearLayout(this).apply {
+        home = FrameLayout(this)
+        val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(32), dp(48), dp(32), dp(24))
         }
         clock = tv("", 76f, white).apply { setOnClickListener { openClock() } }
+        analog = AnalogClock(this).apply {
+            visibility = View.GONE
+            setOnClickListener { openClock() }
+        }
         date = tv("", 13f, gray).apply { letterSpacing = 0.25f }
         favBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val quote = tv("Do the hard work, especially when you don't feel like it.", 15f, Color.rgb(95, 95, 95)).apply {
+        quote = tv("", 15f, Color.rgb(95, 95, 95)).apply {
             typeface = resources.getFont(R.font.assistant_light)
             setPadding(0, dp(28), dp(24), 0)
             setLineSpacing(0f, 1.3f)
         }
+        buildMusic()
         val centered = { LinearLayout.LayoutParams(wrap, wrap).apply { gravity = Gravity.CENTER_HORIZONTAL } }
-        home.addView(clock, centered())
-        home.addView(date, centered())
-        home.addView(quote)
-        home.addView(View(this), LinearLayout.LayoutParams(1, 0, 1f))
-        home.addView(favBox, LinearLayout.LayoutParams(match, wrap))
-        home.addView(View(this), LinearLayout.LayoutParams(1, 0, 1f))
+        col.addView(clock, centered())
+        col.addView(analog, LinearLayout.LayoutParams(dp(150), dp(150)).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            bottomMargin = dp(14)
+        })
+        col.addView(date, centered())
+        col.addView(quote)
+        col.addView(music, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(28) })
+        col.addView(View(this), LinearLayout.LayoutParams(1, 0, 1f))
+        col.addView(favBox, LinearLayout.LayoutParams(match, wrap))
+        col.addView(View(this), LinearLayout.LayoutParams(1, 0, 1f))
+        home.addView(col, FrameLayout.LayoutParams(match, match))
+
+        val gear = GearIcon(this).apply {
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            setOnClickListener { startActivity(Intent(this@MainActivity, SettingsActivity::class.java)) }
+        }
+        home.addView(gear, FrameLayout.LayoutParams(dp(44), dp(44), Gravity.TOP or Gravity.END).apply {
+            topMargin = dp(8); rightMargin = dp(14)
+        })
 
         // Drawer
         drawer = LinearLayout(this).apply {
@@ -183,7 +234,7 @@ class MainActivity : Activity() {
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
                 override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
-                override fun afterTextChanged(s: Editable?) { filter(s?.toString() ?: "", autoLaunch = true) }
+                override fun afterTextChanged(s: Editable?) { filter(s?.toString() ?: "") }
             })
             setOnEditorActionListener { _, _, _ -> filtered.firstOrNull()?.let { launch(it) }; true }
         }
@@ -220,7 +271,14 @@ class MainActivity : Activity() {
         gestures = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
             override fun onFling(e1: MotionEvent?, e2: MotionEvent, vx: Float, vy: Float): Boolean {
                 if (e1 == null) return false
+                val dx = e2.x - e1.x
                 val dy = e2.y - e1.y
+                if (abs(dx) > abs(dy)) {
+                    if (abs(dx) < dp(80) || abs(vx) < 600) return false
+                    if (dx > 0) { if (prefs.getBoolean("swipe_camera", true)) openCamera() }
+                    else startActivity(Intent(this@MainActivity, StatsActivity::class.java))
+                    return true
+                }
                 if (abs(dy) < dp(80) || abs(vy) < 600) return false
                 if (dy < 0) showDrawer() else expandNotifications()
                 return true
@@ -228,15 +286,27 @@ class MainActivity : Activity() {
         })
     }
 
+    private fun applySettings() {
+        val analogOn = prefs.getBoolean("clock_analog", false)
+        clock.visibility = if (analogOn) View.GONE else View.VISIBLE
+        analog.visibility = if (analogOn) View.VISIBLE else View.GONE
+        val q = prefs.getString("quote", Mono.DEFAULT_QUOTE) ?: ""
+        quote.text = q
+        quote.visibility = if (q.isBlank()) View.GONE else View.VISIBLE
+    }
+
     private fun updateClock() {
         val now = Date()
         clock.text = SimpleDateFormat("HH:mm", Locale.getDefault()).format(now)
-        date.text = SimpleDateFormat("EEEE  d MMMM", Locale.ENGLISH).format(now).uppercase(Locale.ENGLISH)
+        analog.time = now.time
+        val d = SimpleDateFormat("EEEE  d MMMM", Locale.ENGLISH).format(now).uppercase(Locale.ENGLISH)
+        val t = tempText()
+        date.text = if (t != null) "$d  ·  $t" else d
     }
 
     private fun showDrawer() {
         search.setText("")
-        filter("", autoLaunch = false)
+        filter("")
         list.setSelection(0)
         home.visibility = View.GONE
         drawer.alpha = 0f
@@ -266,6 +336,18 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun openCamera() {
+        val tries = listOf(
+            Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA),
+            packageManager.getLaunchIntentForPackage("com.sec.android.app.camera"),
+            packageManager.getLaunchIntentForPackage("com.google.android.GoogleCamera")
+        )
+        for (i in tries) {
+            if (i == null) continue
+            try { startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); return } catch (_: Exception) {}
+        }
+    }
+
     @SuppressLint("WrongConstant")
     private fun expandNotifications() {
         try {
@@ -273,6 +355,269 @@ class MainActivity : Activity() {
             Class.forName("android.app.StatusBarManager").getMethod("expandNotificationsPanel").invoke(sb)
         } catch (_: Exception) {}
     }
+
+    /** One-time ask on Android 13+, so the "time's up" notification can show. */
+    private fun askNotificationsOnce() {
+        if (Build.VERSION.SDK_INT < 33 || Mono.hasPostNotif(this)) return
+        if (!prefs.getBoolean("social_on", true) || prefs.getBoolean("asked_notif", false)) return
+        prefs.edit().putBoolean("asked_notif", true).apply()
+        AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+            .setTitle("Allow notifications?")
+            .setMessage("When your time on a social app is up, Mono sends one notification that it closes in 5 minutes. That's the only notification Mono sends.")
+            .setPositiveButton("Continue") { _, _ -> requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 3) }
+            .setNegativeButton("Not now", null)
+            .show()
+    }
+
+    // ---------- Temperature ----------
+
+    private var weatherBusy = false
+    private val weatherLoop = object : Runnable {
+        override fun run() {
+            refreshWeather()
+            if (resumed) handler.postDelayed(this, 5 * 60_000L)
+        }
+    }
+
+    private fun tempText(): String? {
+        if (!prefs.getBoolean("temp_on", false) || !Mono.hasLocation(this)) return null
+        val at = prefs.getLong("temp_at", 0)
+        if (at == 0L || System.currentTimeMillis() - at > 3 * 3600_000L) return null
+        val c = prefs.getFloat("temp_c", 0f)
+        return when (prefs.getString("temp_unit", "C")) {
+            "F" -> "${(c * 9f / 5f + 32f).roundToInt()}°F"
+            "K" -> "${(c + 273.15f).roundToInt()} K"
+            else -> "${c.roundToInt()}°"
+        }
+    }
+
+    /** Gets the temperature from Open-Meteo at most every 30 minutes. */
+    private fun refreshWeather() {
+        if (!prefs.getBoolean("temp_on", false) || !Mono.hasLocation(this)) return
+        if (System.currentTimeMillis() - prefs.getLong("temp_at", 0) < 30 * 60_000L) return
+        if (weatherBusy) return
+        weatherBusy = true
+        approxLocation { loc ->
+            if (loc == null) { weatherBusy = false; return@approxLocation }
+            Thread {
+                val t = fetchTemp(loc.latitude, loc.longitude)
+                runOnUiThread {
+                    weatherBusy = false
+                    if (t != null) {
+                        prefs.edit().putFloat("temp_c", t).putLong("temp_at", System.currentTimeMillis()).apply()
+                        updateClock()
+                    }
+                }
+            }.start()
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun approxLocation(cb: (Location?) -> Unit) {
+        val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+        val providers = mutableListOf(LocationManager.NETWORK_PROVIDER, LocationManager.PASSIVE_PROVIDER, LocationManager.GPS_PROVIDER)
+        if (Build.VERSION.SDK_INT >= 31) providers.add(0, LocationManager.FUSED_PROVIDER)
+        val last = providers.mapNotNull { try { lm.getLastKnownLocation(it) } catch (_: Exception) { null } }
+            .maxByOrNull { it.time }
+        if (last != null && System.currentTimeMillis() - last.time < 3 * 3600_000L) { cb(last); return }
+        val live = providers.filter { it != LocationManager.PASSIVE_PROVIDER }
+            .firstOrNull { try { lm.isProviderEnabled(it) } catch (_: Exception) { false } }
+        if (live == null) { cb(last); return }
+        var done = false
+        val finish = { l: Location? -> if (!done) { done = true; cb(l ?: last) } }
+        try {
+            if (Build.VERSION.SDK_INT >= 30) {
+                lm.getCurrentLocation(live, null, mainExecutor) { l -> finish(l) }
+            } else {
+                @Suppress("DEPRECATION")
+                lm.requestSingleUpdate(live, object : LocationListener {
+                    override fun onLocationChanged(l: Location) { finish(l) }
+                    @Deprecated("Deprecated in Java")
+                    override fun onStatusChanged(p: String?, s: Int, e: Bundle?) {}
+                    override fun onProviderEnabled(p: String) {}
+                    override fun onProviderDisabled(p: String) { finish(null) }
+                }, Looper.getMainLooper())
+            }
+            handler.postDelayed({ finish(null) }, 20_000L)
+        } catch (_: Exception) { finish(null) }
+    }
+
+    private fun fetchTemp(lat: Double, lon: Double): Float? = try {
+        val url = URL(String.format(Locale.US,
+            "https://api.open-meteo.com/v1/forecast?latitude=%.2f&longitude=%.2f&current=temperature_2m", lat, lon))
+        val c = url.openConnection() as HttpURLConnection
+        c.connectTimeout = 10_000
+        c.readTimeout = 10_000
+        val body = c.inputStream.bufferedReader().use { it.readText() }
+        c.disconnect()
+        JSONObject(body).getJSONObject("current").getDouble("temperature_2m").toFloat()
+    } catch (_: Exception) { null }
+
+    // ---------- Music ----------
+
+    private lateinit var music: LinearLayout
+    private lateinit var mSource: TextView
+    private lateinit var mTitle: TextView
+    private lateinit var mArtist: TextView
+    private lateinit var mProgress: ThinLine
+    private lateinit var mPlay: Glyph
+    private var msm: MediaSessionManager? = null
+    private var controller: MediaController? = null
+    private var lastPlaying = 0L
+
+    private val sessions = MediaSessionManager.OnActiveSessionsChangedListener { l -> pick(l) }
+    private val ctrlCb = object : MediaController.Callback() {
+        override fun onPlaybackStateChanged(state: PlaybackState?) = renderMusic()
+        override fun onMetadataChanged(metadata: MediaMetadata?) = renderMusic()
+        override fun onSessionDestroyed() { setController(null); refreshSessions() }
+    }
+    private val progressLoop = object : Runnable {
+        override fun run() {
+            updateProgress()
+            handler.postDelayed(this, 500)
+        }
+    }
+    private val musicRecheck = Runnable { renderMusic() }
+
+    private fun buildMusic() {
+        music = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+        mSource = tv("", 10f, Color.rgb(95, 95, 95)).apply { letterSpacing = 0.25f }
+        mTitle = tv("", 18f, white).apply {
+            typeface = appFont
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        mArtist = tv("", 13f, gray).apply {
+            typeface = appFont
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        mProgress = ThinLine(this)
+        val controls = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val prev = Glyph(this, Glyph.PREV).apply { setOnClickListener { controller?.transportControls?.skipToPrevious() } }
+        mPlay = Glyph(this, Glyph.PAUSE).apply {
+            setOnClickListener {
+                val c = controller ?: return@setOnClickListener
+                if (isPlaying(c)) c.transportControls.pause() else c.transportControls.play()
+            }
+        }
+        val next = Glyph(this, Glyph.NEXT).apply { setOnClickListener { controller?.transportControls?.skipToNext() } }
+        controls.addView(prev, LinearLayout.LayoutParams(dp(40), dp(40)))
+        controls.addView(mPlay, LinearLayout.LayoutParams(dp(48), dp(40)).apply { leftMargin = dp(10); rightMargin = dp(10) })
+        controls.addView(next, LinearLayout.LayoutParams(dp(40), dp(40)))
+
+        music.addView(mSource)
+        music.addView(mTitle, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(4) })
+        music.addView(mArtist)
+        music.addView(mProgress, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(2)).apply { topMargin = dp(12) })
+        music.addView(controls, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(6); leftMargin = -dp(10)
+        })
+    }
+
+    private fun isPlaying(c: MediaController): Boolean {
+        val s = c.playbackState?.state
+        return s == PlaybackState.STATE_PLAYING || s == PlaybackState.STATE_BUFFERING
+    }
+
+    private fun startMusic() {
+        if (!prefs.getBoolean("music_on", false) || !Mono.hasListener(this)) { setController(null); return }
+        val m = getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
+        msm = m
+        try {
+            m.addOnActiveSessionsChangedListener(sessions, ComponentName(this, MediaListener::class.java))
+        } catch (_: Exception) {}
+        refreshSessions()
+    }
+
+    private fun stopMusic() {
+        try { msm?.removeOnActiveSessionsChangedListener(sessions) } catch (_: Exception) {}
+        msm = null
+        setController(null)
+        handler.removeCallbacks(progressLoop)
+        handler.removeCallbacks(musicRecheck)
+    }
+
+    private fun refreshSessions() {
+        val m = msm ?: return
+        try { pick(m.getActiveSessions(ComponentName(this, MediaListener::class.java))) } catch (_: Exception) { setController(null) }
+    }
+
+    private fun pick(list: List<MediaController>?) {
+        val l = list ?: emptyList()
+        val c = l.firstOrNull { isPlaying(it) } ?: l.firstOrNull { it.metadata != null }
+        if (c?.sessionToken != controller?.sessionToken || c == null) setController(c) else renderMusic()
+    }
+
+    private fun setController(c: MediaController?) {
+        controller?.let { try { it.unregisterCallback(ctrlCb) } catch (_: Exception) {} }
+        controller = c
+        c?.registerCallback(ctrlCb, handler)
+        renderMusic()
+    }
+
+    private fun renderMusic() {
+        val c = controller
+        val md = c?.metadata
+        val title = md?.getString(MediaMetadata.METADATA_KEY_TITLE) ?: md?.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)
+        val playing = c != null && isPlaying(c)
+        val now = System.currentTimeMillis()
+        if (playing) lastPlaying = now
+        val paused = c?.playbackState?.state == PlaybackState.STATE_PAUSED
+        // Shown while something plays, and for 5 minutes after a pause so it can be resumed.
+        val show = prefs.getBoolean("music_on", false) && c != null && !title.isNullOrBlank() &&
+            (playing || (paused && now - lastPlaying < 5 * 60_000L))
+        handler.removeCallbacks(musicRecheck)
+        if (!show) {
+            if (music.visibility == View.VISIBLE) {
+                music.animate().alpha(0f).setDuration(180).withEndAction { music.visibility = View.GONE }.start()
+            }
+            handler.removeCallbacks(progressLoop)
+            return
+        }
+        if (paused) handler.postDelayed(musicRecheck, 5 * 60_000L - (now - lastPlaying) + 500)
+        val artist = md?.getString(MediaMetadata.METADATA_KEY_ARTIST)
+            ?: md?.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)
+            ?: md?.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE) ?: ""
+        mTitle.text = title
+        mArtist.text = artist
+        mArtist.visibility = if (artist.isBlank()) View.GONE else View.VISIBLE
+        mSource.text = appLabel(c!!.packageName).uppercase(Locale.ENGLISH)
+        mPlay.kind = if (playing) Glyph.PAUSE else Glyph.PLAY
+        mPlay.invalidate()
+        if (music.visibility != View.VISIBLE) {
+            music.alpha = 0f
+            music.visibility = View.VISIBLE
+            music.animate().alpha(1f).setDuration(220).start()
+        }
+        updateProgress()
+        handler.removeCallbacks(progressLoop)
+        if (playing) handler.postDelayed(progressLoop, 500)
+    }
+
+    private fun updateProgress() {
+        val c = controller ?: return
+        val dur = c.metadata?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L
+        val st = c.playbackState
+        if (dur <= 0L || st == null) { mProgress.visibility = View.INVISIBLE; return }
+        mProgress.visibility = View.VISIBLE
+        var pos = st.position
+        if (st.state == PlaybackState.STATE_PLAYING && st.lastPositionUpdateTime > 0) {
+            pos += ((SystemClock.elapsedRealtime() - st.lastPositionUpdateTime) * st.playbackSpeed).toLong()
+        }
+        mProgress.fraction = pos.toFloat() / dur
+    }
+
+    private fun appLabel(pkg: String): String =
+        apps.find { it.pkg == pkg }?.label ?: try {
+            packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
+        } catch (_: Exception) { pkg }
 
     // ---------- Apps ----------
 
@@ -283,13 +628,13 @@ class MainActivity : Activity() {
             .filter { it.pkg != packageName }
             .distinctBy { it.pkg }
             .sortedBy { it.label.lowercase() }
-        if (::search.isInitialized) filter(search.text.toString(), autoLaunch = false)
+        if (::search.isInitialized) filter(search.text.toString())
     }
 
-    private fun filter(q: String, autoLaunch: Boolean) {
+    /** Filters the list as you type. Nothing opens until you tap it. */
+    private fun filter(q: String) {
         filtered = if (q.isBlank()) apps else apps.filter { it.label.contains(q.trim(), ignoreCase = true) }
         adapter.notifyDataSetChanged()
-        if (autoLaunch && q.trim().length >= 2 && filtered.size == 1) launch(filtered[0])
     }
 
     private fun launch(app: App) {
