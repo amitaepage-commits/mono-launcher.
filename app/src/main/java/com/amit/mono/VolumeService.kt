@@ -41,7 +41,6 @@ import android.widget.TextView
 import android.widget.Toast
 import kotlin.math.abs
 import kotlin.math.log10
-import kotlin.math.max
 import kotlin.math.roundToInt
 
 class VolumeService : AccessibilityService() {
@@ -54,22 +53,19 @@ class VolumeService : AccessibilityService() {
         AudioManager.STREAM_MUSIC to "MEDIA"
     )
 
-    private data class Brand(val name: String, val maxSpl: Int, val words: List<String>)
-
-    private val brands = listOf(
-        Brand("APPLE", 100, listOf("airpods", "beats")),
-        Brand("SONY", 100, listOf("sony", "wh-1000", "wf-1000")),
-        Brand("BOSE", 98, listOf("bose", "quietcomfort")),
-        Brand("GALAXY BUDS", 98, listOf("galaxy buds", "buds3", "buds2", "buds fe", "buds pro", "buds live")),
-        Brand("JBL", 102, listOf("jbl")),
-        Brand("SKULLCANDY", 103, listOf("skullcandy"))
+    /** Rough loudness at the ear (dB SPL) at full volume. Estimates, ±5-10 dB. */
+    private data class Brand(val label: String, val words: List<String>, val maxSpl: Int)
+    private val brandList = listOf(
+        Brand("APPLE", listOf("airpods", "beats", "powerbeats", "studio buds"), 100),
+        Brand("SONY", listOf("sony", "wh-", "wf-", "linkbuds", "ult wear"), 100),
+        Brand("BOSE", listOf("bose", "quietcomfort"), 98),
+        Brand("GALAXY BUDS", listOf("galaxy buds", "buds3", "buds2", "buds fe", "buds pro", "buds live"), 98),
+        Brand("JBL", listOf("jbl"), 102),
+        Brand("SKULLCANDY", listOf("skullcandy", "crusher", "indy", "dime", "sesh", "hesh", "rail", "push active", "method"), 103)
     )
-    private val speakerWords = listOf("speaker", "flip", "charge", "boom", "soundlink", "soundcore", "go ")
-    private val btTypes = setOf(
-        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
-        AudioDeviceInfo.TYPE_BLE_HEADSET,
-        AudioDeviceInfo.TYPE_BLE_SPEAKER
-    )
+    /** Portable speakers: loudness at 1 m instead of at the ear. */
+    private val speakerWords = listOf("flip", "charge", "clip", "xtreme", "boombox", "partybox", "soundlink", "srs-", "ult field", "go 4", "go 3")
+    private val btTypes = listOf(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLE_HEADSET, AudioDeviceInfo.TYPE_BLE_SPEAKER)
 
     private lateinit var am: AudioManager
     private lateinit var wm: WindowManager
@@ -509,49 +505,52 @@ class VolumeService : AccessibilityService() {
 
     private fun refresh() {
         styleDnd()
-        val dev = outputDevice()
-        for ((s, bar) in bars) {
-            val f = fraction(s)
-            bar.fraction = f
-            bar.text = if (s == media) mediaText(f, dev) else "${(f * 100).roundToInt()}"
+        for ((stream, bar) in bars) {
+            val min = minVol(stream); val max = am.getStreamMaxVolume(stream); val idx = am.getStreamVolume(stream)
+            bar.fraction = (idx - min).toFloat() / (max - min).coerceAtLeast(1)
+            bar.text = if (stream == media) mediaText(idx, max) else
+                if (idx <= 0) "MUTE" else "${dbfs(stream, idx, max, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER).roundToInt()}\ndB"
             bar.invalidate()
         }
+    }
+
+    private fun mediaText(idx: Int, max: Int): String {
+        val dev = outputDevice()
+        val name = dev?.productName?.toString()?.lowercase() ?: ""
+        val bt = dev != null && dev.type in btTypes
+        val brand = if (bt) brandList.firstOrNull { b -> b.words.any { it in name } } else null
+        val speaker = bt && speakerWords.any { it in name }
         mediaLabel?.text = when {
-            dev == null -> "MEDIA"
-            dev.second != null && dev.third -> "${dev.second!!.name} · 1 M"
-            dev.second != null -> dev.second!!.name
-            else -> "BLUETOOTH"
+            brand != null && speaker -> "${brand.label} · 1 M"
+            brand != null -> brand.label
+            bt -> "BLUETOOTH"
+            else -> "MEDIA"
         }
+        if (idx <= 0) return "MUTE"
+        val db = dbfs(media, idx, max, dev?.type ?: AudioDeviceInfo.TYPE_BUILTIN_SPEAKER)
+        return if (brand != null) {
+            val maxSpl = if (speaker) 88 else brand.maxSpl
+            "≈${(maxSpl + db).roundToInt().coerceAtLeast(0)}\ndB"
+        } else "${db.roundToInt()}\ndB"
     }
 
-    // first = device name, second = known brand, third = is speaker
-    private fun outputDevice(): Triple<String, Brand?, Boolean>? {
-        val out = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-            .firstOrNull { it.type in btTypes } ?: return null
-        val name = out.productName?.toString()?.lowercase() ?: ""
-        val brand = brands.firstOrNull { b -> b.words.any { name.contains(it) } }
-        val speaker = out.type == AudioDeviceInfo.TYPE_BLE_SPEAKER || speakerWords.any { name.contains(it) }
-        return Triple(name, brand, speaker)
-    }
-
-    private fun dbfs(f: Float): Float {
-        if (f <= 0f) return -96f
-        return max(-96f, 20f * log10(f * f))
-    }
-
-    private fun mediaText(f: Float, dev: Triple<String, Brand?, Boolean>?): String {
-        if (am.getStreamVolume(media) <= minVol(media) || f <= 0f) return "MUTE"
-        val brand = dev?.second
-        val maxSpl = when {
-            brand != null && dev?.third == true -> 88
-            brand != null -> brand.maxSpl
-            dev != null && dev.third -> 88
-            else -> null
+    /** Attenuation relative to full volume, as Android computes it (0 = max). */
+    private fun dbfs(stream: Int, idx: Int, max: Int, type: Int): Float {
+        var db = Float.NaN
+        if (Build.VERSION.SDK_INT >= 28) {
+            try { db = am.getStreamVolumeDb(stream, idx, type) } catch (_: Exception) {}
         }
-        return if (maxSpl != null) {
-            val db = max(0f, maxSpl + dbfs(f)).roundToInt()
-            if (brand != null) "≈$db\ndB" else "$db\ndB"
-        } else "${(f * 100).roundToInt()}"
+        if (db.isNaN() || db.isInfinite()) db = (20 * log10(idx.toDouble() / max)).toFloat()
+        return db
+    }
+
+    private fun outputDevice(): AudioDeviceInfo? {
+        val outs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        val prio = btTypes + listOf(
+            AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_USB_HEADSET
+        )
+        for (t in prio) outs.firstOrNull { it.type == t }?.let { return it }
+        return outs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
     }
 
     // ---------- Views ----------
@@ -603,6 +602,7 @@ class VolumeService : AccessibilityService() {
         private val tp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             textAlign = Paint.Align.CENTER
             typeface = font
+            textSize = 11 * ctx.resources.displayMetrics.scaledDensity
         }
         private val r = RectF()
         private val slop = ViewConfiguration.get(ctx).scaledTouchSlop
@@ -621,13 +621,14 @@ class VolumeService : AccessibilityService() {
             canvas.drawRoundRect(r, rad, rad, fg)
             canvas.restore()
 
-            tp.textSize = w * 0.26f
             val lines = text.split("\n")
-            val lh = tp.textSize * 1.1f
-            var y = h - w * 0.45f - lh * (lines.size - 1)
+            val lh = tp.fontSpacing * 0.9f
+            var y = h - 10 * resources.displayMetrics.density - lh * (lines.size - 1)
             for (line in lines) {
-                tp.color = if (y - tp.textSize / 2 > top) Color.BLACK else Color.WHITE
-                canvas.drawText(line, w / 2f, y, tp)
+                tp.color = Color.WHITE
+                canvas.save(); canvas.clipRect(0f, 0f, w, top); canvas.drawText(line, w / 2f, y, tp); canvas.restore()
+                tp.color = Color.BLACK
+                canvas.save(); canvas.clipRect(0f, top, w, h); canvas.drawText(line, w / 2f, y, tp); canvas.restore()
                 y += lh
             }
         }
