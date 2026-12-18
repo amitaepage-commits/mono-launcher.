@@ -40,7 +40,6 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import kotlin.math.abs
-import kotlin.math.log10
 import kotlin.math.roundToInt
 
 class VolumeService : AccessibilityService() {
@@ -203,21 +202,35 @@ class VolumeService : AccessibilityService() {
     private fun buildExpanded() {
         bars.clear()
         columns.clear()
-        val root = FrameLayout(this).apply { setOnClickListener { removePanel() } }
+        val root = FrameLayout(this).apply {
+            clipChildren = false
+            setOnClickListener { removePanel() }
+        }
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            isClickable = true
+            clipChildren = false
+            clipToPadding = false
         }
-        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        // Fixed-width columns so all four bars always fit and stay centered
+        val colW = minOf(dp(70), (resources.displayMetrics.widthPixels - dp(24)) / allStreams.size)
+        val barW = minOf(dp(50), colW - dp(12))
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            isBaselineAligned = false
+            clipChildren = false
+        }
         for ((stream, name) in allStreams) {
             val c = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER_HORIZONTAL
+                clipChildren = false
+                isClickable = true
             }
             val bar = Bar(this, stream)
             bars[stream] = bar
-            c.addView(bar, LinearLayout.LayoutParams(dp(50), dp(230)))
+            c.addView(bar, LinearLayout.LayoutParams(barW, dp(230)))
             val label = TextView(this).apply {
                 text = name
                 textSize = 9f
@@ -228,13 +241,13 @@ class VolumeService : AccessibilityService() {
                 isSingleLine = true
             }
             if (stream == media) mediaLabel = label
-            c.addView(label, LinearLayout.LayoutParams(dp(70), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            c.addView(label, LinearLayout.LayoutParams(colW, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = dp(10)
             })
-            row.addView(c)
+            row.addView(c, LinearLayout.LayoutParams(colW, ViewGroup.LayoutParams.WRAP_CONTENT))
             columns += stream to c
         }
-        col.addView(row)
+        col.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
         val icon = DndIcon(this)
         dndIcon = icon
@@ -261,7 +274,7 @@ class VolumeService : AccessibilityService() {
         ).apply { topMargin = dp(26) })
 
         root.addView(col, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER
         ))
         content = col
 
@@ -297,9 +310,9 @@ class VolumeService : AccessibilityService() {
         if (m != null && mediaBar != null && compactLoc[0] != 0) {
             val loc = IntArray(2)
             mediaBar.getLocationOnScreen(loc)
-            val sx = dp(38).toFloat() / dp(50)
+            val sx = dp(38).toFloat() / mediaBar.width.coerceAtLeast(1)
             val sy = dp(150).toFloat() / dp(230)
-            val dx = compactLoc[0] - loc[0] + (dp(38) - dp(50)) / 2f
+            val dx = compactLoc[0] - loc[0] + (dp(38) - mediaBar.width) / 2f
             val dy = compactLoc[1] - loc[1] + (dp(150) - dp(230)) / 2f
             columns.forEachIndexed { i, (stream, c) ->
                 c.pivotX = c.width / 2f
@@ -407,9 +420,9 @@ class VolumeService : AccessibilityService() {
         if (m != null && mediaBar != null && compactLoc[0] != 0) {
             val loc = IntArray(2)
             mediaBar.getLocationOnScreen(loc)
-            val sx = dp(38).toFloat() / dp(50)
+            val sx = dp(38).toFloat() / mediaBar.width.coerceAtLeast(1)
             val sy = dp(150).toFloat() / dp(230)
-            val dx = compactLoc[0] - loc[0] + (dp(38) - dp(50)) / 2f
+            val dx = compactLoc[0] - loc[0] + (dp(38) - mediaBar.width) / 2f
             val dy = compactLoc[1] - loc[1] + (dp(150) - dp(230)) / 2f
             columns.forEach { (stream, c) ->
                 c.pivotX = c.width / 2f
@@ -509,7 +522,7 @@ class VolumeService : AccessibilityService() {
             val min = minVol(stream); val max = am.getStreamMaxVolume(stream); val idx = am.getStreamVolume(stream)
             bar.fraction = (idx - min).toFloat() / (max - min).coerceAtLeast(1)
             bar.text = if (stream == media) mediaText(idx, max) else
-                if (idx <= 0) "MUTE" else "${dbfs(stream, idx, max, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER).roundToInt()}\ndB"
+                if (idx <= min) "MUTE" else "${dbfs(stream, idx, max, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER).roundToInt()}\ndB"
             bar.invalidate()
         }
     }
@@ -526,7 +539,7 @@ class VolumeService : AccessibilityService() {
             bt -> "BLUETOOTH"
             else -> "MEDIA"
         }
-        if (idx <= 0) return "MUTE"
+        if (idx <= minVol(media)) return "MUTE"
         val db = dbfs(media, idx, max, dev?.type ?: AudioDeviceInfo.TYPE_BUILTIN_SPEAKER)
         return if (brand != null) {
             val maxSpl = if (speaker) 88 else brand.maxSpl
@@ -534,14 +547,42 @@ class VolumeService : AccessibilityService() {
         } else "${db.roundToInt()}\ndB"
     }
 
-    /** Attenuation relative to full volume, as Android computes it (0 = max). */
+    /**
+     * Attenuation relative to full volume (0 dB = max), as Android computes it.
+     * Some phones (Samsung) return a broken scale from getStreamVolumeDb, so the
+     * system value is used only if it looks like real dB; otherwise Android's
+     * default volume curve is used (1% = -58 dB, 20% = -40, 60% = -17, 100% = 0).
+     */
     private fun dbfs(stream: Int, idx: Int, max: Int, type: Int): Float {
-        var db = Float.NaN
-        if (Build.VERSION.SDK_INT >= 28) {
-            try { db = am.getStreamVolumeDb(stream, idx, type) } catch (_: Exception) {}
+        val min = minVol(stream)
+        val sys = sysDb(stream, idx, type)
+        val sysMax = sysDb(stream, max, type)
+        val sysLow = sysDb(stream, (min + 1).coerceAtMost(max), type)
+        val plausible = sys != null && sysMax != null && sysLow != null &&
+            sysMax in -3f..0.5f && sys in -100f..0.5f && sysMax - sysLow >= 15f
+        return if (plausible) sys!! - sysMax!! else curveDb(idx - min, max - min)
+    }
+
+    private fun sysDb(stream: Int, idx: Int, type: Int): Float? {
+        if (Build.VERSION.SDK_INT < 28) return null
+        return try {
+            am.getStreamVolumeDb(stream, idx, type).takeIf { !it.isNaN() && !it.isInfinite() }
+        } catch (_: Exception) { null }
+    }
+
+    private val curve = floatArrayOf(1f, -58f, 20f, -40f, 60f, -17f, 100f, 0f)
+
+    private fun curveDb(step: Int, steps: Int): Float {
+        if (steps <= 0 || step <= 0) return -96f
+        val pct = 100f * step / steps
+        if (pct <= curve[0]) return curve[1]
+        var i = 0
+        while (i + 2 < curve.size) {
+            val x0 = curve[i]; val y0 = curve[i + 1]; val x1 = curve[i + 2]; val y1 = curve[i + 3]
+            if (pct <= x1) return y0 + (pct - x0) / (x1 - x0) * (y1 - y0)
+            i += 2
         }
-        if (db.isNaN() || db.isInfinite()) db = (20 * log10(idx.toDouble() / max)).toFloat()
-        return db
+        return 0f
     }
 
     private fun outputDevice(): AudioDeviceInfo? {
