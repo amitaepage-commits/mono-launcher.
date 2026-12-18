@@ -2,7 +2,6 @@ package com.amit.mono
 
 import android.annotation.SuppressLint
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
@@ -361,12 +360,9 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT < 33 || Mono.hasPostNotif(this)) return
         if (!prefs.getBoolean("social_on", true) || prefs.getBoolean("asked_notif", false)) return
         prefs.edit().putBoolean("asked_notif", true).apply()
-        AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-            .setTitle("Allow notifications?")
-            .setMessage("When your time on a social app is up, Mono sends one notification that it closes in 5 minutes. That's the only notification Mono sends.")
-            .setPositiveButton("Continue") { _, _ -> requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 3) }
-            .setNegativeButton("Not now", null)
-            .show()
+        MonoSheet.ask(this, "Focus", "Allow notifications",
+            "One notification when your time on a social app is up, 5 minutes before it closes. Nothing else."
+        ) { requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 3) }
     }
 
     // ---------- Temperature ----------
@@ -692,9 +688,8 @@ class MainActivity : Activity() {
         options += "Uninstall" to {
             startActivity(Intent(Intent.ACTION_DELETE, Uri.parse("package:${app.pkg}")))
         }
-        AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-            .setTitle(app.label)
-            .setItems(options.map { it.first }.toTypedArray()) { _, w -> options[w].second() }
-            .show()
+        val sheet = MonoSheet(this).title(app.label)
+        for ((label, act) in options) sheet.item(label, act)
+        sheet.show()
     }
 }
