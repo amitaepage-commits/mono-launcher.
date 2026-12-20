@@ -113,6 +113,7 @@ class MainActivity : Activity() {
         resumed = true
         todayAt = 0L
         registerReceiver(tick, IntentFilter(Intent.ACTION_TIME_TICK))
+        if (Sync.takeNew(this)) renderFavs()
         applySettings()
         updateClock()
         refreshWeather()
@@ -131,6 +132,7 @@ class MainActivity : Activity() {
         handler.removeCallbacks(weatherLoop)
         stopMusic()
         Inbox.unlisten(this, inboxChanged)
+        Sync.push(this)
     }
 
     override fun onStop() {

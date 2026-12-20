@@ -36,8 +36,9 @@ import java.util.concurrent.Executor
 
 /**
  * Mono accounts, on Firebase Authentication: Google, or email and password
- * with a verification link. The account id (uid) is meant to become the
- * RevenueCat app user id, so premium follows the account.
+ * with a verification link. Settings sync to the account (see [Sync]).
+ * The account id (uid) is meant to become the RevenueCat app user id,
+ * so premium follows the account.
  *
  * Everything still works when a build has no Firebase config
  * (no google-services.json): [ready] is false and the Account screen says so.
@@ -178,6 +179,13 @@ object Account {
     }
 
     private fun deleteNow(c: Context, u: FirebaseUser, done: Done) {
+        // The synced settings go first, while the account can still reach them.
+        Sync.deleteRemote(u.uid) { err ->
+            if (err != null) done.done(message(err)) else deleteUser(c, u, done)
+        }
+    }
+
+    private fun deleteUser(c: Context, u: FirebaseUser, done: Done) {
         u.delete().addOnCompleteListener { t ->
             if (t.isSuccessful) {
                 signOut(c)
@@ -188,13 +196,13 @@ object Account {
 
     // ---------- Hooks ----------
 
-    @Suppress("UNUSED_PARAMETER")
     private fun onSignedIn(c: Context) {
+        Sync.pull(c)
         // When RevenueCat is added: Purchases.sharedInstance.logIn(uid) so premium follows the account.
     }
 
-    @Suppress("UNUSED_PARAMETER")
     private fun onSignedOut(c: Context) {
+        Sync.forget(c)
         // When RevenueCat is added: Purchases.sharedInstance.logOut().
     }
 

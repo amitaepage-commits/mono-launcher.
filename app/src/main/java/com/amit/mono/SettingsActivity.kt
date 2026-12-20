@@ -74,6 +74,11 @@ class SettingsActivity : Activity() {
         render()
     }
 
+    override fun onPause() {
+        super.onPause()
+        Sync.push(this)
+    }
+
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         render()

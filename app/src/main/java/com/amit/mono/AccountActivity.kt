@@ -121,7 +121,7 @@ class AccountActivity : Activity() {
     }
 
     private fun signedOut() {
-        col.addView(ui.tv("Optional. Mono works the same without an account. Signing in keeps premium tied to you, on any phone.",
+        col.addView(ui.tv("Optional. Mono works the same without an account. Signed in, your settings and premium come with you to a new phone.",
             15f, ui.gray, ui.light).apply { setLineSpacing(0f, 1.3f) }, lp(top = 14))
         showError()
         if (Account.googleReady(this)) {
@@ -223,6 +223,9 @@ class AccountActivity : Activity() {
         })
         col.addView(idRow, lp())
 
+        col.addView(ui.tv("Your settings and home apps sync to this account. Stats stay on the phone.",
+            12f, ui.dim, ui.light).apply { setLineSpacing(0f, 1.25f) }, lp(top = 4))
+
         group("ACCOUNT")
         action("Sign out") {
             MonoSheet(this).title("Sign out?", "Account")
@@ -231,7 +234,7 @@ class AccountActivity : Activity() {
                 .quiet("Cancel" to {}).show()
         }
         action("Delete account") { confirmDelete() }
-        col.addView(ui.tv("Deletes your Mono account and sign-in for good. Settings and stats on this phone stay.",
+        col.addView(ui.tv("Deletes your Mono account and its saved settings for good. Settings and stats on this phone stay.",
             12f, ui.dim, ui.light).apply { setLineSpacing(0f, 1.25f) }, lp(top = 2))
     }
 
