@@ -28,8 +28,8 @@ import android.widget.TextView
 import android.widget.Toast
 
 /**
- * Settings in four parts: a short top list (Stats, Home screen, Focus,
- * Permissions), each part on its own screen with a title and a back arrow.
+ * Settings in five parts: a short top list (Account, Stats, Home screen,
+ * Focus, Permissions), each part on its own screen with a title and a back arrow.
  */
 class SettingsActivity : Activity() {
 
@@ -112,6 +112,9 @@ class SettingsActivity : Activity() {
     private fun root() {
         title("Settings")
         col.addView(line(), lp(top = 22))
+        category(R.drawable.ic_account, "Account", Account.summary(this), false) {
+            startActivity(Intent(this, AccountActivity::class.java))
+        }
         category(R.drawable.ic_stats, "Stats",
             if (Mono.hasUsage(this)) "Your week, graded, and where the time went" else "Needs usage access",
             false) { startActivity(Intent(this, StatsActivity::class.java)) }

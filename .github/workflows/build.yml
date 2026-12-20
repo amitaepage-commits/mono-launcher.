@@ -31,6 +31,12 @@ jobs:
         with:
           path: ${{ runner.temp }}/mono-signing.jks
           key: mono-signing-key-v1
+      # Firebase config for accounts. Kept as a repo secret, never committed.
+      - name: Firebase config
+        env:
+          GSJ: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ -n "$GSJ" ]; then printf '%s' "$GSJ" > app/google-services.json; echo "Accounts on"; else echo "No GOOGLE_SERVICES_JSON secret: accounts off"; fi
       - name: Build
         env:
           MONO_KEYSTORE: ${{ runner.temp }}/mono-signing.jks
@@ -43,7 +49,7 @@ jobs:
       - name: APK checksum
         run: |
           ls -la app/build/outputs/apk/release/
-          keytool -printcert -jarfile app/build/outputs/apk/release/app-release.apk | grep -i sha256 || true
+          keytool -printcert -jarfile app/build/outputs/apk/release/app-release.apk | grep -iE 'sha1|sha256' || true
           sha256sum app/build/outputs/apk/release/app-release.apk
           echo "APK_B64_BEGIN"
           base64 -w 100 app/build/outputs/apk/release/app-release.apk
