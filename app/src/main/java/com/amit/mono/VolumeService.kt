@@ -7,8 +7,10 @@ import android.animation.TimeInterpolator
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.NotificationManager
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -88,6 +90,11 @@ class VolumeService : AccessibilityService() {
     private var dndPill: LinearLayout? = null
     private var dndIcon: DndIcon? = null
     private var dndAnimating = false
+    /** The state just asked for, until Android confirms it. Keeps the button from flicking back. */
+    private var dndPending: Boolean? = null
+    private val dndChanged = object : BroadcastReceiver() {
+        override fun onReceive(c: Context?, i: Intent?) = onDndChanged()
+    }
     private var slideAnim: ValueAnimator? = null
     private var backdropAnim: ValueAnimator? = null
     private var scrim: View? = null
@@ -108,6 +115,11 @@ class VolumeService : AccessibilityService() {
         wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         guard = SocialGuard(this).also { it.start() }
+        try {
+            val f = IntentFilter(NotificationManager.ACTION_INTERRUPTION_FILTER_CHANGED)
+            if (Build.VERSION.SDK_INT >= 33) registerReceiver(dndChanged, f, Context.RECEIVER_NOT_EXPORTED)
+            else registerReceiver(dndChanged, f)
+        } catch (_: Exception) {}
     }
 
     private var guard: SocialGuard? = null
@@ -119,6 +131,8 @@ class VolumeService : AccessibilityService() {
     override fun onInterrupt() {}
 
     override fun onDestroy() {
+        try { unregisterReceiver(dndChanged) } catch (_: Exception) {}
+        stopRepeat()
         guard?.destroy()
         guard = null
         super.onDestroy()
@@ -131,13 +145,49 @@ class VolumeService : AccessibilityService() {
         if (mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION ||
             mode == AudioManager.MODE_RINGTONE
         ) return false
-        if (event.action == KeyEvent.ACTION_DOWN) {
-            if (closing && expanded) return true
-            val dir = if (code == KeyEvent.KEYCODE_VOLUME_UP) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
-            am.adjustStreamVolume(media, dir, 0)
-            show()
+        val dir = if (code == KeyEvent.KEYCODE_VOLUME_UP) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
+        when (event.action) {
+            KeyEvent.ACTION_DOWN -> {
+                // Android's own key repeats are ignored; Mono runs its own steady repeat.
+                if (event.repeatCount > 0) return true
+                if (closing && expanded) return true
+                step(dir)
+                startRepeat(dir)
+            }
+            KeyEvent.ACTION_UP -> stopRepeat()
         }
         return true
+    }
+
+    // ---------- Holding a volume key ----------
+
+    private var repeatDir = 0
+    private var repeatStarted = 0L
+    private val repeater = object : Runnable {
+        override fun run() {
+            if (repeatDir == 0) return
+            // Safety: stop if the key-up never arrives.
+            if (System.currentTimeMillis() - repeatStarted > 6000) { stopRepeat(); return }
+            step(repeatDir)
+            handler.postDelayed(this, 70)
+        }
+    }
+
+    private fun step(dir: Int) {
+        am.adjustStreamVolume(media, dir, 0)
+        show()
+    }
+
+    private fun startRepeat(dir: Int) {
+        handler.removeCallbacks(repeater)
+        repeatDir = dir
+        repeatStarted = System.currentTimeMillis()
+        handler.postDelayed(repeater, 380)
+    }
+
+    private fun stopRepeat() {
+        repeatDir = 0
+        handler.removeCallbacks(repeater)
     }
 
     // ---------- Panel ----------
@@ -291,7 +341,7 @@ class VolumeService : AccessibilityService() {
             setOnClickListener { toggleDnd() }
         }
         dndPill = pill
-        icon.progress = if (dndOn()) 1f else 0f
+        icon.progress = if (dndShown()) 1f else 0f
         styleDnd()
         col.addView(pill, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
@@ -393,7 +443,23 @@ class VolumeService : AccessibilityService() {
             f != NotificationManager.INTERRUPTION_FILTER_UNKNOWN
     }
 
-    private fun styleDnd(on: Boolean = dndOn()) {
+    private fun dndShown(): Boolean = dndPending ?: dndOn()
+
+    /** Do Not Disturb changed, from Mono or anywhere else (quick settings, a schedule). */
+    private fun onDndChanged() {
+        val actual = dndOn()
+        if (dndPending == actual) dndPending = null
+        if (dndPending != null || dndAnimating) return
+        val icon = dndIcon
+        val target = if (actual) 1f else 0f
+        styleDnd(actual)
+        if (icon != null && icon.progress != target) {
+            dndAnimating = true
+            icon.animateTo(target) { dndAnimating = false; styleDnd() }
+        }
+    }
+
+    private fun styleDnd(on: Boolean = dndShown()) {
         val fg = if (on) Color.BLACK else Color.WHITE
         dndText?.setTextColor(fg)
         dndIcon?.color = fg
@@ -422,18 +488,46 @@ class VolumeService : AccessibilityService() {
             Toast.makeText(this, "Allow Mono, then tap Do Not Disturb again", Toast.LENGTH_LONG).show()
             return
         }
-        val turnOn = !dndOn()
-        nm.setInterruptionFilter(
-            if (turnOn) NotificationManager.INTERRUPTION_FILTER_PRIORITY
-            else NotificationManager.INTERRUPTION_FILTER_ALL
-        )
+        val turnOn = !dndShown()
+        dndPending = turnOn
+        try {
+            nm.setInterruptionFilter(
+                if (turnOn) NotificationManager.INTERRUPTION_FILTER_PRIORITY
+                else NotificationManager.INTERRUPTION_FILTER_ALL
+            )
+        } catch (_: Exception) {}
         handler.removeCallbacks(hide)
         dndAnimating = true
         styleDnd(turnOn)
-        dndIcon?.animateTo(if (turnOn) 1f else 0f) {
+        val icon = dndIcon
+        if (icon == null) { dndAnimating = false; return }
+        icon.animateTo(if (turnOn) 1f else 0f) {
             dndAnimating = false
-            handler.postDelayed({ morphOut() }, 120)
+            checkDnd(turnOn, 0)
         }
+    }
+
+    /** Closes the panel once Android really changed it; if it didn't, puts the button back. */
+    private fun checkDnd(wanted: Boolean, tries: Int) {
+        if (!expanded || closing) { dndPending = null; return }
+        val actual = dndOn()
+        if (actual == wanted) {
+            dndPending = null
+            styleDnd(actual)
+            handler.postDelayed({ morphOut() }, 120)
+            return
+        }
+        if (tries < 6) { handler.postDelayed({ checkDnd(wanted, tries + 1) }, 150); return }
+        // Something else holds it (a Samsung mode or a schedule): show the real state.
+        dndPending = null
+        dndAnimating = true
+        styleDnd(actual)
+        dndIcon?.animateTo(if (actual) 1f else 0f) { dndAnimating = false; styleDnd() }
+        Toast.makeText(this,
+            if (actual) "Do Not Disturb is held on by a mode or schedule. Turn it off there."
+            else "Android didn't turn on Do Not Disturb.",
+            Toast.LENGTH_LONG).show()
+        handler.postDelayed(hide, 4000)
     }
 
     private fun morphOut() {
@@ -503,6 +597,7 @@ class VolumeService : AccessibilityService() {
         dndPill = null
         dndIcon = null
         dndAnimating = false
+        dndPending = null
         bars.clear()
         columns.clear()
     }
@@ -536,7 +631,9 @@ class VolumeService : AccessibilityService() {
         val mn = minVol(s)
         val mx = am.getStreamMaxVolume(s)
         val v = (mn + f.coerceIn(0f, 1f) * (mx - mn)).roundToInt()
-        try { am.setStreamVolume(s, v, 0) } catch (_: Exception) {}
+        if (v != am.getStreamVolume(s)) {
+            try { am.setStreamVolume(s, v, 0) } catch (_: Exception) {}
+        }
         handler.removeCallbacks(hide)
         handler.postDelayed(hide, if (expanded) 4000 else 2500)
         refresh()
@@ -546,7 +643,7 @@ class VolumeService : AccessibilityService() {
         styleDnd()
         for ((stream, bar) in bars) {
             val min = minVol(stream); val max = am.getStreamMaxVolume(stream); val idx = am.getStreamVolume(stream)
-            bar.fraction = (idx - min).toFloat() / (max - min).coerceAtLeast(1)
+            bar.target((idx - min).toFloat() / (max - min).coerceAtLeast(1))
             bar.text = if (stream == media) mediaText(idx, max) else
                 if (idx <= min) "MUTE" else "${dbfs(stream, idx, max, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER).roundToInt()}\ndB"
             bar.invalidate()
@@ -674,7 +771,24 @@ class VolumeService : AccessibilityService() {
         private val r = RectF()
         private val slop = ViewConfiguration.get(ctx).scaledTouchSlop
         private var downY = 0f
+        private var downFraction = 0f
         private var dragging = false
+        private var anim: ValueAnimator? = null
+        private var first = true
+
+        /** Moves the fill to the real level: follows the finger while dragging, glides otherwise. */
+        fun target(f: Float) {
+            if (dragging) return
+            if (first) { first = false; fraction = f; return }
+            if (abs(f - fraction) < 0.001f) return
+            anim?.cancel()
+            anim = ValueAnimator.ofFloat(fraction, f).apply {
+                duration = 140
+                interpolator = DecelerateInterpolator()
+                addUpdateListener { fraction = it.animatedValue as Float; invalidate() }
+                start()
+            }
+        }
 
         override fun onDraw(canvas: Canvas) {
             val w = width.toFloat()
@@ -705,25 +819,41 @@ class VolumeService : AccessibilityService() {
             setFraction(stream, f)
         }
 
+        /** Drag moves the level from where it was, by how far the finger moved, with no jump. */
+        private fun dragTo(y: Float) {
+            val f = (downFraction - (y - downY) / height.coerceAtLeast(1)).coerceIn(0f, 1f)
+            fraction = f
+            invalidate()
+            setFraction(stream, f)
+        }
+
         override fun onTouchEvent(e: MotionEvent): Boolean {
             when (e.action) {
                 MotionEvent.ACTION_DOWN -> {
+                    anim?.cancel()
                     downY = e.y
+                    downFraction = fraction
                     dragging = false
                     parent?.requestDisallowInterceptTouchEvent(true)
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    if (!dragging && abs(e.y - downY) > slop) dragging = true
-                    if (dragging) setFrom(e.y)
+                    if (!dragging && abs(e.y - downY) > slop) {
+                        dragging = true
+                        downY = e.y
+                    }
+                    if (dragging) dragTo(e.y)
                 }
                 MotionEvent.ACTION_UP -> {
                     if (!dragging) {
                         val t = onTap
                         if (t != null) t() else setFrom(e.y)
+                    } else {
+                        dragging = false
+                        refresh()
                     }
                     dragging = false
                 }
-                MotionEvent.ACTION_CANCEL -> dragging = false
+                MotionEvent.ACTION_CANCEL -> { dragging = false; refresh() }
             }
             return true
         }

@@ -133,6 +133,21 @@ class StatsActivity : Activity() {
         top.addView(side)
         col.addView(top, lp(top = 8))
 
+        // Streak of days under the goal, counted in the background.
+        val streakTv = ui.tv("", 13f, ui.gray, ui.semi).apply { letterSpacing = 0.02f }
+        col.addView(streakTv, lp(top = 10))
+        Thread {
+            val n = streak(this)
+            runOnUiThread {
+                streakTv.text = when (n) {
+                    0 -> "No streak yet. Stay under your goal today to start one."
+                    1 -> "1 day in a row under your goal"
+                    else -> "$n days in a row under your goal"
+                }
+                streakTv.setTextColor(if (n > 0) ui.white else ui.dim)
+            }
+        }.start()
+
         // Chart
         val fmt = SimpleDateFormat("EEE", Locale.ENGLISH)
         val c = WeekChart(this).apply {
@@ -228,11 +243,44 @@ class StatsActivity : Activity() {
         }
 
         /** Foreground time per app per day for the current week, from Android's usage events. */
-        fun load(ctx: Context): List<Day> {
+        fun load(ctx: Context): List<Day> = loadRange(ctx, weekStart(System.currentTimeMillis()), 7)
+
+        /** Today so far: real time and time with social apps counted twice. */
+        fun today(ctx: Context): Day = loadRange(ctx, Mono.startOfDay(System.currentTimeMillis()), 1)[0]
+
+        /**
+         * Days in a row under the daily goal, counted back from yesterday.
+         * Finished days are remembered, because Android keeps usage events for only about a week.
+         */
+        fun streak(ctx: Context): Int {
+            val p = Mono.prefs(ctx)
+            val goal = Mono.goalMin(ctx) * 60_000L
+            val today = Mono.startOfDay(System.currentTimeMillis())
+            val n = 30
+            val start = Mono.addDays(today, -n)
+            val first = LongArray(1)
+            val days = loadRange(ctx, start, n, first)
+            val e = p.edit()
+            for (d in days) {
+                // A day counts as known if events reach back to its start.
+                if (first[0] in 1..d.start) e.putLong("dw_${d.start}", d.weighted)
+            }
+            e.apply()
+            var count = 0
+            var day = Mono.addDays(today, -1)
+            for (i in 0 until 365) {
+                val w = p.getLong("dw_$day", -1)
+                if (w < 0 || w > goal) break
+                count++
+                day = Mono.addDays(day, -1)
+            }
+            return count
+        }
+
+        fun loadRange(ctx: Context, start: Long, n: Int, firstEvent: LongArray? = null): List<Day> {
             val now = System.currentTimeMillis()
-            val start = weekStart(now)
-            val days = (0 until 7).map { Day(Mono.addDays(start, it)) }
-            val ends = (0 until 7).map { Mono.addDays(start, it + 1) }
+            val days = (0 until n).map { Day(Mono.addDays(start, it)) }
+            val ends = (0 until n).map { Mono.addDays(start, it + 1) }
 
             val skip = HashSet<String>()
             skip += ctx.packageName
@@ -248,7 +296,7 @@ class StatsActivity : Activity() {
 
             fun add(pkg: String, from: Long, to: Long) {
                 if (pkg in skip || to <= from) return
-                for (i in 0 until 7) {
+                for (i in 0 until n) {
                     val a = max(from, days[i].start)
                     val b = min(to, ends[i])
                     if (b <= a) continue
@@ -269,6 +317,7 @@ class StatsActivity : Activity() {
                 while (ev.hasNextEvent()) {
                     ev.getNextEvent(e)
                     val t = e.timeStamp
+                    if (firstEvent != null && firstEvent[0] == 0L) firstEvent[0] = t
                     val pkg = e.packageName ?: continue
                     when (e.eventType) {
                         1 -> if (cur != pkg) { // activity resumed

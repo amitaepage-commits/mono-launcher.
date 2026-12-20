@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.BroadcastReceiver
 import android.content.ComponentName
+import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -25,6 +26,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.AlarmClock
+import android.provider.CalendarContract
 import android.provider.MediaStore
 import android.provider.Settings
 import android.text.Editable
@@ -60,7 +62,7 @@ class MainActivity : Activity() {
     private val white = Color.WHITE
     private val gray = Color.rgb(140, 140, 140)
     private val dark = Color.rgb(60, 60, 60)
-    private val maxFavs = 7
+    private val maxFavs = Mono.MAX_HOME
 
     private lateinit var prefs: SharedPreferences
     private lateinit var root: FrameLayout
@@ -69,6 +71,7 @@ class MainActivity : Activity() {
     private lateinit var clock: TextView
     private lateinit var analog: AnalogClock
     private lateinit var date: TextView
+    private lateinit var todayTv: TextView
     private lateinit var quote: TextView
     private lateinit var favBox: LinearLayout
     private lateinit var search: EditText
@@ -108,13 +111,17 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         resumed = true
+        todayAt = 0L
         registerReceiver(tick, IntentFilter(Intent.ACTION_TIME_TICK))
         applySettings()
         updateClock()
         refreshWeather()
         handler.postDelayed(weatherLoop, 5 * 60_000L)
         startMusic()
-        askNotificationsOnce()
+        Mono.applyGray(this)
+        Inbox.listen(this, inboxChanged)
+        renderInbox()
+        if (!askInboxOnce()) askNotificationsOnce()
     }
 
     override fun onPause() {
@@ -123,11 +130,12 @@ class MainActivity : Activity() {
         try { unregisterReceiver(tick) } catch (_: Exception) {}
         handler.removeCallbacks(weatherLoop)
         stopMusic()
+        Inbox.unlisten(this, inboxChanged)
     }
 
     override fun onStop() {
         super.onStop()
-        if (drawer.visibility == View.VISIBLE) showHome()
+        if (drawer.visibility == View.VISIBLE || inbox.visibility == View.VISIBLE) showHome()
     }
 
     override fun onDestroy() {
@@ -143,11 +151,13 @@ class MainActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (drawer.visibility == View.VISIBLE) showHome()
+        if (inbox.visibility == View.VISIBLE) closeInbox()
+        else if (drawer.visibility == View.VISIBLE) showHome()
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-        if (home.visibility == View.VISIBLE) gestures.onTouchEvent(ev)
+        if (home.visibility == View.VISIBLE && inbox.visibility != View.VISIBLE) gestures.onTouchEvent(ev)
+        else if (inbox.visibility == View.VISIBLE) inboxGestures.onTouchEvent(ev)
         return super.dispatchTouchEvent(ev)
     }
 
@@ -185,7 +195,16 @@ class MainActivity : Activity() {
             visibility = View.GONE
             setOnClickListener { openClock() }
         }
-        date = tv("", 13f, gray).apply { letterSpacing = 0.25f }
+        date = tv("", 13f, gray).apply {
+            letterSpacing = 0.25f
+            setOnClickListener { openCalendar() }
+        }
+        todayTv = tv("", 12f, gray).apply {
+            typeface = appFont
+            letterSpacing = 0.08f
+            visibility = View.GONE
+            setOnClickListener { startActivity(Intent(this@MainActivity, StatsActivity::class.java)) }
+        }
         favBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         quote = tv("", 15f, Color.rgb(95, 95, 95)).apply {
             typeface = resources.getFont(R.font.assistant_light)
@@ -199,6 +218,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_HORIZONTAL
             bottomMargin = dp(14)
         })
+        col.addView(todayTv, centered().apply { bottomMargin = dp(10) })
         col.addView(date, centered())
         col.addView(quote)
         col.addView(music, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(28) })
@@ -264,8 +284,10 @@ class MainActivity : Activity() {
         drawer.addView(line, LinearLayout.LayoutParams(match, dp(1)).apply { bottomMargin = dp(8) })
         drawer.addView(list, LinearLayout.LayoutParams(match, 0, 1f))
 
+        buildInbox()
         root.addView(home, FrameLayout.LayoutParams(match, match))
         root.addView(drawer, FrameLayout.LayoutParams(match, match))
+        root.addView(inbox, FrameLayout.LayoutParams(match, match))
 
         gestures = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
             override fun onFling(e1: MotionEvent?, e2: MotionEvent, vx: Float, vy: Float): Boolean {
@@ -279,7 +301,9 @@ class MainActivity : Activity() {
                     return true
                 }
                 if (abs(dy) < dp(80) || abs(vy) < 600) return false
-                if (dy < 0) showDrawer() else expandNotifications()
+                if (dy < 0) showDrawer()
+                else if (Inbox.on(this@MainActivity) && Mono.hasListener(this@MainActivity)) openInbox()
+                else expandNotifications()
                 return true
             }
         })
@@ -294,7 +318,26 @@ class MainActivity : Activity() {
         quote.visibility = if (q.isBlank()) View.GONE else View.VISIBLE
     }
 
+    private var todayAt = 0L
+
+    /** Screen time today under the clock; it changes color once the daily goal is passed. */
+    private fun refreshToday(force: Boolean = true) {
+        if (!Mono.hasUsage(this)) { todayTv.visibility = View.GONE; return }
+        if (!force && SystemClock.elapsedRealtime() - todayAt < 5 * 60_000L) return
+        todayAt = SystemClock.elapsedRealtime()
+        Thread {
+            val d = StatsActivity.today(this)
+            runOnUiThread {
+                val over = d.weighted > Mono.goalMin(this) * 60_000L
+                todayTv.text = "${Mono.dur(d.total)} today"
+                todayTv.setTextColor(if (over) Color.rgb(235, 80, 80) else gray)
+                todayTv.visibility = View.VISIBLE
+            }
+        }.start()
+    }
+
     private fun updateClock() {
+        if (::todayTv.isInitialized && resumed) refreshToday(force = false)
         val now = Date()
         clock.text = SimpleDateFormat("HH:mm", Locale.getDefault()).format(now)
         analog.time = now.time
@@ -320,7 +363,22 @@ class MainActivity : Activity() {
         (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
             .hideSoftInputFromWindow(search.windowToken, 0)
         drawer.visibility = View.GONE
+        inbox.visibility = View.GONE
         home.visibility = View.VISIBLE
+    }
+
+    private fun openCalendar() {
+        val at = ContentUris.withAppendedId(CalendarContract.CONTENT_URI.buildUpon().appendPath("time").build(), System.currentTimeMillis())
+        val tries = listOf(
+            Intent(Intent.ACTION_VIEW).setData(at),
+            packageManager.getLaunchIntentForPackage("com.samsung.android.calendar"),
+            packageManager.getLaunchIntentForPackage("com.google.android.calendar"),
+            Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_CALENDAR)
+        )
+        for (i in tries) {
+            if (i == null) continue
+            try { startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); return } catch (_: Exception) {}
+        }
     }
 
     private fun openClock() {
@@ -378,7 +436,7 @@ class MainActivity : Activity() {
     private fun tempText(): String? {
         if (!prefs.getBoolean("temp_on", false) || !Mono.hasLocation(this)) return null
         val at = prefs.getLong("temp_at", 0)
-        if (at == 0L || System.currentTimeMillis() - at > 3 * 3600_000L) return null
+        if (at == 0L || System.currentTimeMillis() - at > 60 * 60_000L) return null
         val c = prefs.getFloat("temp_c", 0f)
         return when (prefs.getString("temp_unit", "C")) {
             "F" -> "${(c * 9f / 5f + 32f).roundToInt()}°F"
@@ -387,10 +445,10 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Gets the temperature from Open-Meteo at most every 30 minutes. */
+    /** Gets the temperature from Open-Meteo at most every 15 minutes (how often it updates). */
     private fun refreshWeather() {
         if (!prefs.getBoolean("temp_on", false) || !Mono.hasLocation(this)) return
-        if (System.currentTimeMillis() - prefs.getLong("temp_at", 0) < 30 * 60_000L) return
+        if (System.currentTimeMillis() - prefs.getLong("temp_at", 0) < 15 * 60_000L) return
         if (weatherBusy) return
         weatherBusy = true
         approxLocation { loc ->
@@ -415,12 +473,14 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT >= 31) providers.add(0, LocationManager.FUSED_PROVIDER)
         val last = providers.mapNotNull { try { lm.getLastKnownLocation(it) } catch (_: Exception) { null } }
             .maxByOrNull { it.time }
-        if (last != null && System.currentTimeMillis() - last.time < 3 * 3600_000L) { cb(last); return }
+        // A stale fix (another city, hours ago) was why the number could be off: only use a fresh one.
+        if (last != null && System.currentTimeMillis() - last.time < 20 * 60_000L) { cb(last); return }
         val live = providers.filter { it != LocationManager.PASSIVE_PROVIDER }
             .firstOrNull { try { lm.isProviderEnabled(it) } catch (_: Exception) { false } }
-        if (live == null) { cb(last); return }
+        if (live == null) { cb(last?.takeIf { System.currentTimeMillis() - it.time < 3 * 3600_000L }); return }
         var done = false
-        val finish = { l: Location? -> if (!done) { done = true; cb(l ?: last) } }
+        val usable = last?.takeIf { System.currentTimeMillis() - it.time < 3 * 3600_000L }
+        val finish = { l: Location? -> if (!done) { done = true; cb(l ?: usable) } }
         try {
             if (Build.VERSION.SDK_INT >= 30) {
                 lm.getCurrentLocation(live, null, mainExecutor) { l -> finish(l) }
@@ -440,7 +500,7 @@ class MainActivity : Activity() {
 
     private fun fetchTemp(lat: Double, lon: Double): Float? = try {
         val url = URL(String.format(Locale.US,
-            "https://api.open-meteo.com/v1/forecast?latitude=%.2f&longitude=%.2f&current=temperature_2m", lat, lon))
+            "https://api.open-meteo.com/v1/forecast?latitude=%.3f&longitude=%.3f&current=temperature_2m&timezone=auto", lat, lon))
         val c = url.openConnection() as HttpURLConnection
         c.connectTimeout = 10_000
         c.readTimeout = 10_000
@@ -615,6 +675,188 @@ class MainActivity : Activity() {
             packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
         } catch (_: Exception) { pkg }
 
+    // ---------- Quiet inbox ----------
+
+    private lateinit var inbox: LinearLayout
+    private lateinit var inboxList: LinearLayout
+    private lateinit var inboxGestures: GestureDetector
+    private val openCats = HashSet<String>()
+    private val inboxChanged = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+        handler.post { renderInbox() }
+    }
+
+    private fun buildInbox() {
+        inbox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.BLACK)
+            setPadding(dp(32), dp(40), dp(32), dp(16))
+            visibility = View.GONE
+            isClickable = true
+        }
+        val top = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        top.addView(tv("INBOX", 11f, gray).apply { letterSpacing = 0.25f }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        top.addView(tv("clear all", 13f, dark).apply {
+            typeface = appFont
+            setPadding(dp(12), dp(8), 0, dp(8))
+            setOnClickListener {
+                MonoSheet(this@MainActivity).title("Clear the inbox?", "Inbox")
+                    .text("Everything in every category goes.")
+                    .primary("Clear all") { Inbox.clear(this@MainActivity, null) }
+                    .quiet("Cancel" to {}).show()
+            }
+        })
+        inbox.addView(top)
+        val sc = android.widget.ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+        }
+        inboxList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        sc.addView(inboxList, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        inbox.addView(sc, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dp(18) })
+        inbox.addView(tv("swipe up to close", 11f, dark).apply { gravity = Gravity.CENTER; typeface = appFont },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        inboxGestures = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onFling(e1: MotionEvent?, e2: MotionEvent, vx: Float, vy: Float): Boolean {
+                if (e1 == null) return false
+                val dy = e2.y - e1.y
+                if (dy < -dp(100) && abs(dy) > abs(e2.x - e1.x) && sc.scrollY + sc.height >= inboxList.height - dp(4)) {
+                    closeInbox(); return true
+                }
+                return false
+            }
+        })
+    }
+
+    private fun openInbox() {
+        openCats.clear()
+        renderInbox()
+        inbox.visibility = View.VISIBLE
+        inbox.translationY = -root.height * 0.08f
+        inbox.alpha = 0f
+        inbox.animate().translationY(0f).alpha(1f).setDuration(240)
+            .setInterpolator(android.view.animation.DecelerateInterpolator(1.6f)).start()
+    }
+
+    private fun closeInbox() {
+        inbox.animate().translationY(-root.height * 0.06f).alpha(0f).setDuration(180).withEndAction {
+            inbox.visibility = View.GONE
+            inbox.translationY = 0f
+        }.start()
+    }
+
+    /** Closed categories with a small gray dot for anything new. No counts, no previews until opened. */
+    private fun renderInbox() {
+        if (!::inboxList.isInitialized) return
+        inboxList.removeAllViews()
+        val items = Inbox.load(this)
+        for (cat in Inbox.CATEGORIES) {
+            val inCat = items.filter { it.cat == cat }.sortedByDescending { it.time }
+            val open = cat in openCats
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(16), 0, dp(16))
+                setOnClickListener {
+                    if (open) openCats.remove(cat) else { openCats.add(cat); Inbox.markSeen(this@MainActivity, cat) }
+                    renderInbox()
+                }
+            }
+            row.addView(tv(cat, 26f, if (inCat.isEmpty()) dark else white).apply { typeface = appFont })
+            if (!open && Inbox.hasNew(this, cat, inCat)) {
+                row.addView(View(this).apply {
+                    background = android.graphics.drawable.GradientDrawable().apply {
+                        shape = android.graphics.drawable.GradientDrawable.OVAL
+                        setColor(Color.rgb(110, 110, 110))
+                    }
+                }, LinearLayout.LayoutParams(dp(6), dp(6)).apply { leftMargin = dp(12) })
+            }
+            inboxList.addView(row)
+            if (!open) continue
+            if (inCat.isEmpty()) {
+                inboxList.addView(tv("Nothing here.", 14f, dark).apply { typeface = resources.getFont(R.font.assistant_light) })
+            }
+            for (it in inCat.take(40)) inboxList.addView(inboxItem(it))
+            if (inCat.isNotEmpty()) inboxList.addView(tv("clear ${cat.lowercase()}", 13f, dark).apply {
+                typeface = appFont
+                setPadding(0, dp(10), 0, dp(14))
+                setOnClickListener { Inbox.clear(this@MainActivity, cat) }
+            })
+        }
+    }
+
+    private fun inboxItem(it: Inbox.Item): View {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(10), 0, dp(10))
+            setOnClickListener { _ -> openItem(it) }
+        }
+        val ago = android.text.format.DateUtils.getRelativeTimeSpanString(it.time, System.currentTimeMillis(),
+            android.text.format.DateUtils.MINUTE_IN_MILLIS, android.text.format.DateUtils.FORMAT_ABBREV_RELATIVE)
+        box.addView(tv("${appLabel(it.pkg).uppercase(Locale.ENGLISH)}  ·  $ago", 10f, Color.rgb(95, 95, 95)).apply { letterSpacing = 0.15f })
+        if (it.title.isNotBlank()) box.addView(tv(it.title, 16f, white).apply {
+            typeface = appFont
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        })
+        if (it.text.isNotBlank()) box.addView(tv(it.text, 14f, gray).apply {
+            typeface = resources.getFont(R.font.assistant_light)
+            maxLines = 3
+            ellipsize = TextUtils.TruncateAt.END
+        })
+        return box
+    }
+
+    private fun openItem(it: Inbox.Item) {
+        val pi = Inbox.taps[it.key]
+        Inbox.remove(this, it.key)
+        var opened = false
+        if (pi != null) try {
+            if (Build.VERSION.SDK_INT >= 34) {
+                val o = android.app.ActivityOptions.makeBasic()
+                    .setPendingIntentBackgroundActivityStartMode(android.app.ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED)
+                pi.send(this, 0, null, null, null, null, o.toBundle())
+            } else pi.send()
+            opened = true
+        } catch (_: Exception) {}
+        if (!opened) packageManager.getLaunchIntentForPackage(it.pkg)?.let {
+            try { startActivity(it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (_: Exception) {}
+        }
+    }
+
+    /** Offered once: notifications from these apps go quietly to Mono's inbox. */
+    private fun askInboxOnce(): Boolean {
+        if (prefs.getBoolean("asked_inbox", false) || Inbox.on(this)) return false
+        prefs.edit().putBoolean("asked_inbox", true).apply()
+        handler.postDelayed({
+            if (!resumed) return@postDelayed
+            MonoSheet(this).title("A quiet inbox", "New in Mono")
+                .text("Messages, games, email and Google notifications leave the notification shade and wait in Mono. " +
+                    "Swipe down on home to see them. No counts, no previews until you open a category. " +
+                    "Calls, alarms and sign-in codes still come through as usual.")
+                .hint("Needs notification access. Android may still play a sound before Mono takes a notification; " +
+                    "set those apps to Silent once to make it fully quiet.")
+                .primary("Turn on") {
+                    prefs.edit().putBoolean("inbox_on", true).apply()
+                    if (!Mono.hasListener(this)) openListenerSettings()
+                }
+                .quiet("Not now" to {}).show()
+        }, 600)
+        return true
+    }
+
+    private fun openListenerSettings() {
+        val comp = ComponentName(this, MediaListener::class.java).flattenToString()
+        val tries = listOfNotNull(
+            if (Build.VERSION.SDK_INT >= 30) Intent(Settings.ACTION_NOTIFICATION_LISTENER_DETAIL_SETTINGS)
+                .putExtra(Settings.EXTRA_NOTIFICATION_LISTENER_COMPONENT_NAME, comp) else null,
+            Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+        )
+        for (i in tries) { try { startActivity(i); return } catch (_: Exception) {} }
+    }
+
     // ---------- Apps ----------
 
     private fun loadApps() {
@@ -651,7 +893,8 @@ class MainActivity : Activity() {
 
     private fun renderFavs() {
         favBox.removeAllViews()
-        val shown = favs().mapNotNull { p -> apps.find { it.pkg == p } }
+        // Social apps open only from search, and home holds 4 at most.
+        val shown = favs().filter { !Mono.isSocial(it) }.mapNotNull { p -> apps.find { it.pkg == p } }.take(maxFavs)
         if (shown.isEmpty()) {
             favBox.addView(tv("swipe up · long-press an app to pin it", 13f, dark))
             return
@@ -666,8 +909,17 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun pickReplace(app: App, f: List<String>) {
+        val sheet = MonoSheet(this).title("Replace which app?", app.label)
+        for ((i, p) in f.withIndex()) {
+            val label = apps.find { it.pkg == p }?.label ?: continue
+            sheet.item(label) { saveFavs(f.toMutableList().also { it[i] = app.pkg }) }
+        }
+        sheet.quiet("Cancel" to {}).show()
+    }
+
     private fun appMenu(app: App) {
-        val f = favs()
+        val f = favs().filter { !Mono.isSocial(it) }.take(maxFavs)
         val isFav = app.pkg in f
         val options = mutableListOf<Pair<String, () -> Unit>>()
         if (isFav) {
@@ -678,8 +930,16 @@ class MainActivity : Activity() {
             }
         } else {
             options += "Pin to home" to {
-                if (f.size >= maxFavs) Toast.makeText(this, "Max $maxFavs apps. Less is more.", Toast.LENGTH_SHORT).show()
-                else saveFavs(f + app.pkg)
+                when {
+                    Mono.isSocial(app.pkg) -> MonoSheet(this).title("Search only", app.label)
+                        .text("Social apps can't go on the home screen. Open them by typing their name, so it's always on purpose.")
+                        .primary("OK") {}.show()
+                    f.size >= maxFavs -> MonoSheet(this).title("Home is full", app.label)
+                        .text("Home holds $maxFavs apps. Replace one with ${app.label}?")
+                        .primary("Replace an app") { pickReplace(app, f) }
+                        .quiet("Cancel" to {}).show()
+                    else -> saveFavs(f + app.pkg)
+                }
             }
         }
         options += "App info" to {

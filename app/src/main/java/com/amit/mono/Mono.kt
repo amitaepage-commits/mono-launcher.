@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.AppOpsManager
 import android.content.Context
 import android.content.SharedPreferences
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Process
@@ -98,6 +99,147 @@ object Mono {
         ratio <= 2.2 -> "D"
         else -> "F"
     }
+
+    // ---------- Extending time ----------
+
+    /** A sentence to type before getting more time. [shown] may carry an emoji that isn't typed. */
+    class Line(val typed: String, val shown: String = typed, val note: String? = null)
+
+    val SENTENCES = listOf(
+        "I choose to keep scrolling",
+        "This is a choice, not a habit",
+        "I know what I'm giving up right now",
+        "My time is worth more than this feed",
+        "I am choosing this on purpose",
+        "Nothing here will matter tomorrow",
+        "I could be doing something real",
+        "The feed will still be here later",
+        "I'm trading my focus for this",
+        "I am in control of my phone"
+    ).map { Line(it) }
+
+    val ROASTS = listOf(
+        Line("I'm a loser who can't get his shit together"),
+        Line("I'm a disgrace to my family"),
+        Line("I'm a damaged semen"),
+        Line("My thumb gets more exercise than I do"),
+        Line("I'm watching strangers live their lives instead of mine"),
+        Line("Professional scroller, amateur human"),
+        Line("I'll start tomorrow. I won't."),
+        Line("Even my phone is tired of me"),
+        Line("The only greens I consume are from Uber Eats"),
+        Line("I'm such a little Jeffrey", note = "this one's for Hamza"),
+        Line("My ancestors are laughing at me right now"),
+        Line("I drink matcha and wear quarter zips", "I drink matcha and wear quarter zips \uD83E\uDD40"),
+        Line("Fuck me and my granny")
+    )
+
+    fun pickLine(c: Context): Line =
+        (if (prefs(c).getBoolean("roast_on", false)) ROASTS else SENTENCES).random()
+
+    /** Same words, ignoring case, curly quotes, extra spaces and a final full stop. */
+    fun sameWords(a: String, b: String): Boolean {
+        fun n(s: String) = s.replace('\u2019', '\'').replace('\u2018', '\'')
+            .replace(Regex("\\s+"), " ").trim().trimEnd('.', '!').lowercase(Locale.ROOT)
+        return n(a) == n(b)
+    }
+
+    // ---------- Black and white ----------
+
+    /** Android lets an app change the screen colors only with a permission granted once by adb. */
+    fun canGray(c: Context): Boolean =
+        c.checkSelfPermission("android.permission.WRITE_SECURE_SETTINGS") == PackageManager.PERMISSION_GRANTED
+
+    const val GRAY_CMD = "adb shell pm grant com.amit.mono android.permission.WRITE_SECURE_SETTINGS"
+
+    private fun setGray(c: Context, on: Boolean) {
+        val r = c.contentResolver
+        if (on) {
+            Settings.Secure.putInt(r, "accessibility_display_daltonizer", 0)
+            Settings.Secure.putInt(r, "accessibility_display_daltonizer_enabled", 1)
+        } else Settings.Secure.putInt(r, "accessibility_display_daltonizer_enabled", 0)
+    }
+
+    /** Black and white when the switch is on or focus hours are running. Turns off only what Mono turned on. */
+    fun applyGray(c: Context) {
+        if (!canGray(c)) return
+        val p = prefs(c)
+        val want = p.getBoolean("gray_on", false) || focusNow(c) != null
+        try {
+            if (want) {
+                if (!p.getBoolean("gray_by_mono", false) ||
+                    Settings.Secure.getInt(c.contentResolver, "accessibility_display_daltonizer_enabled", 0) != 1) {
+                    setGray(c, true)
+                    p.edit().putBoolean("gray_by_mono", true).apply()
+                }
+            } else if (p.getBoolean("gray_by_mono", false)) {
+                setGray(c, false)
+                p.edit().putBoolean("gray_by_mono", false).apply()
+            }
+        } catch (_: Exception) {}
+    }
+
+    // ---------- Focus schedule ----------
+
+    /** Two windows of fixed hours. Minutes from midnight; days as bits, Sunday = bit 0. */
+    class Window(val id: Int, val name: String, val on: Boolean, val from: Int, val to: Int, val days: Int) {
+        fun covers(t: Long): Boolean {
+            if (!on) return false
+            val cal = Calendar.getInstance().apply { timeInMillis = t }
+            val m = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
+            val dow = cal.get(Calendar.DAY_OF_WEEK) - 1
+            return if (from <= to) m in from until to && dayOn(dow)
+            // Overnight: the part after midnight belongs to the day it started.
+            else (m >= from && dayOn(dow)) || (m < to && dayOn((dow + 6) % 7))
+        }
+        fun dayOn(d: Int) = days and (1 shl d) != 0
+        /** When this window ends, if it covers [t]. */
+        fun endAfter(t: Long): Long {
+            val cal = Calendar.getInstance().apply {
+                timeInMillis = t
+                set(Calendar.HOUR_OF_DAY, to / 60); set(Calendar.MINUTE, to % 60); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
+            }
+            if (cal.timeInMillis <= t) cal.add(Calendar.DAY_OF_YEAR, 1)
+            return cal.timeInMillis
+        }
+    }
+
+    private val windowDefaults = listOf(
+        Window(1, "School", true, 8 * 60, 14 * 60, 0b0011111),
+        Window(2, "Sleep", false, 23 * 60, 7 * 60, 0b1111111)
+    )
+
+    fun windows(c: Context): List<Window> {
+        val p = prefs(c)
+        return windowDefaults.map { d ->
+            Window(d.id, d.name, p.getBoolean("fw${d.id}_on", d.on), p.getInt("fw${d.id}_from", d.from),
+                p.getInt("fw${d.id}_to", d.to), p.getInt("fw${d.id}_days", d.days))
+        }
+    }
+
+    fun saveWindow(c: Context, w: Window) {
+        prefs(c).edit().putBoolean("fw${w.id}_on", w.on).putInt("fw${w.id}_from", w.from)
+            .putInt("fw${w.id}_to", w.to).putInt("fw${w.id}_days", w.days).apply()
+    }
+
+    fun focusOn(c: Context) = prefs(c).getBoolean("focus_on", false)
+
+    /** The window running now, or null. */
+    fun focusNow(c: Context, t: Long = System.currentTimeMillis()): Window? =
+        if (!focusOn(c)) null else windows(c).firstOrNull { it.covers(t) }
+
+    fun hm(m: Int) = String.format(Locale.US, "%02d:%02d", m / 60, m % 60)
+
+    // ---------- Home screen ----------
+
+    const val MAX_HOME = 4
+
+    fun isGame(c: Context, pkg: String): Boolean = try {
+        val ai = c.packageManager.getApplicationInfo(pkg, 0)
+        @Suppress("DEPRECATION")
+        (Build.VERSION.SDK_INT >= 26 && ai.category == ApplicationInfo.CATEGORY_GAME) ||
+            (ai.flags and ApplicationInfo.FLAG_IS_GAME) != 0
+    } catch (_: Exception) { false }
 
     // ---------- Permissions ----------
 

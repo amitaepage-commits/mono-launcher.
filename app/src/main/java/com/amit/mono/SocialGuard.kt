@@ -6,11 +6,18 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioManager
+import android.media.session.MediaSessionManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
@@ -27,11 +34,14 @@ import android.widget.TextView
 
 /**
  * Asks "How long are you staying?" whenever a social app comes to the front
- * (from the home screen, a notification or recents), closes it when time is up
- * and blocks it during the cooldown. Runs inside the Mono volume accessibility service.
+ * (from the home screen, a notification or recents), after a 5-second pause.
+ * Counts only the time actually spent in the app (on screen, or in a floating
+ * picture-in-picture window), closes it when time is up and blocks it during
+ * the cooldown and during focus hours. Runs inside the Mono volume accessibility service.
  *
  * State per app, in prefs:
- *  end_<pkg>    chosen time is up at this moment
+ *  left_<pkg>   time left in the session, in ms, as of the last time the app went out of view
+ *  sday_<pkg>   the day the session started (leftovers don't carry over to the next day)
  *  close_<pkg>  set when time ran out with the app open: it closes at this moment (5 min later)
  *  closed_<pkg> when it closed; the cooldown is counted from here with the current setting
  */
@@ -40,37 +50,65 @@ class SocialGuard(private val svc: AccessibilityService) {
     private val ui = Ui(svc)
     private val wm = svc.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val nm = svc.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    private val am = svc.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val h = Handler(Looper.getMainLooper())
     private val prefs get() = Mono.prefs(svc)
     private val grace = 5 * 60_000L
 
     private var fg: String? = null
+    private var fgClass: String? = null
+    private var pip: String? = null
+    /** The social app being counted right now, and since when. */
+    private var active: String? = null
+    private var activeSince = 0L
+
     private var prompt: View? = null
     private var promptPkg: String? = null
+    private var timeUp: View? = null
     private var card: View? = null
+    private var lastEvict = 0L
+    private var lastNeverMind = 0L
     private val activities = HashMap<String, Boolean>()
     private val tickR = Runnable { tick() }
     private val hideCard = Runnable { removeCard(true) }
 
     private val now get() = System.currentTimeMillis()
 
-    fun start() = tick()
+    fun start() {
+        // 1.2 kept a wall-clock end time; it doesn't mean anything now.
+        val e = prefs.edit()
+        for (pkg in Mono.SOCIAL.keys) e.remove("end_$pkg")
+        e.apply()
+        tick()
+    }
 
     fun destroy() {
+        commit()
         h.removeCallbacksAndMessages(null)
-        prompt?.let { try { wm.removeView(it) } catch (_: Exception) {} }
-        card?.let { try { wm.removeView(it) } catch (_: Exception) {} }
-        prompt = null; promptPkg = null; card = null
+        for (v in listOf(prompt, card, timeUp)) v?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+        prompt = null; promptPkg = null; card = null; timeUp = null
     }
 
     fun onEvent(e: AccessibilityEvent) {
-        if (e.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
-        val pkg = e.packageName?.toString() ?: return
-        val cls = e.className?.toString() ?: return
-        // Only real screens count; keyboards, the notification shade and overlays don't.
-        if (!isActivity(pkg, cls)) return
-        fg = pkg
-        onForeground(pkg)
+        when (e.eventType) {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
+                val pkg = e.packageName?.toString() ?: return
+                val cls = e.className?.toString() ?: return
+                // Only real screens count; keyboards, the notification shade and overlays don't.
+                if (!isActivity(pkg, cls)) return
+                fg = pkg
+                fgClass = cls
+                pip = findPip()
+                onForeground(pkg)
+            }
+            AccessibilityEvent.TYPE_WINDOWS_CHANGED -> {
+                val p = findPip()
+                if (p != pip) {
+                    pip = p
+                    if (p != null) onPip(p) else tick()
+                }
+            }
+        }
     }
 
     private fun isActivity(pkg: String, cls: String): Boolean = activities.getOrPut("$pkg/$cls") {
@@ -81,76 +119,222 @@ class SocialGuard(private val svc: AccessibilityService) {
         } catch (_: Exception) { false }
     }
 
+    /** The social app showing in a floating picture-in-picture window, if any. */
+    private fun findPip(): String? {
+        if (Build.VERSION.SDK_INT < 26) return null
+        return try {
+            for (w in svc.windows) {
+                if (!w.isInPictureInPictureMode) continue
+                val root = w.root
+                val p = root?.packageName?.toString()
+                @Suppress("DEPRECATION") root?.recycle()
+                if (Mono.isSocial(p)) return p
+            }
+            null
+        } catch (_: Exception) { null }
+    }
+
     private fun on() = prefs.getBoolean("social_on", true)
 
     private fun name(pkg: String) = Mono.SOCIAL[pkg] ?: pkg
 
-    private fun onForeground(pkg: String) {
-        if (promptPkg != null && pkg != promptPkg) dismissPrompt(false)
-        tick()
-        if (!on() || !Mono.isSocial(pkg)) return
-        val p = prefs
-        val closed = p.getLong("closed_$pkg", 0)
+    private fun hasSession(pkg: String) = prefs.contains("left_$pkg") || prefs.getLong("close_$pkg", 0) > 0
+
+    /** A reason the app can't be open now (cooldown or focus hours), as a card title and line. */
+    private fun blocked(pkg: String): Pair<String, String>? {
+        val f = Mono.focusNow(svc)
+        if (f != null) return "Focus hours" to "Social apps open again at ${Mono.hhmm(f.endAfter(now))}"
+        val closed = prefs.getLong("closed_$pkg", 0)
         if (closed > 0) {
             val until = Mono.cooldownEnd(svc, closed)
-            if (now < until) {
-                goHome()
-                showCard("${name(pkg)} is on cooldown", "You can open it again at ${Mono.hhmm(until)}")
-                return
-            }
-            p.edit().remove("closed_$pkg").apply()
+            if (now < until) return "${name(pkg)} is on cooldown" to "You can open it again at ${Mono.hhmm(until)}"
+            prefs.edit().remove("closed_$pkg").apply()
         }
-        if (p.getLong("end_$pkg", 0) > now || p.getLong("close_$pkg", 0) > now) return
+        return null
+    }
+
+    private fun onForeground(pkg: String) {
+        if (promptPkg != null && pkg != promptPkg) dismissPrompt(false)
+        if (timeUp != null && pkg != svc.packageName && !Mono.isSocial(pkg)) dismissTimeUp()
+        val was = active
+        tick()
+        if (!on() || !Mono.isSocial(pkg)) return
+        val b = blocked(pkg)
+        if (b != null) {
+            dismissPrompt(false)
+            evict(pkg)
+            showCard(b.first, b.second)
+            return
+        }
+        if (hasSession(pkg)) {
+            // Back in an app with time left: no question, just how much is left.
+            if (was != pkg && prefs.getLong("close_$pkg", 0) == 0L) {
+                val m = ((remaining(pkg) + 59_999) / 60_000).coerceAtLeast(1)
+                showCard("$m min left on ${name(pkg)}", "Only time in the app counts")
+            }
+            return
+        }
         if (promptPkg == pkg) return
         showPrompt(pkg)
     }
 
-    /** Moves every running session forward: time's up warning, closing, cooldown. */
+    /** A social app went into a floating window. It may only stay there with time on the clock. */
+    private fun onPip(pkg: String) {
+        tick()
+        if (!on()) return
+        val b = blocked(pkg)
+        if (b != null) { evict(pkg); showCard(b.first, b.second); return }
+        // No session (for example "never mind" while a video played): bring it back to ask.
+        // Right after "never mind" it only gets paused, so it can't bounce back and forth.
+        if (!hasSession(pkg)) {
+            if (SystemClock.elapsedRealtime() - lastNeverMind < 5000) pauseMedia(pkg) else evict(pkg)
+        }
+    }
+
+    // ---------- Counting time in the app ----------
+
+    private fun currentActive(): String? {
+        val f = fg
+        if (f != null && Mono.isSocial(f)) return f
+        val p = pip
+        if (p != null && Mono.isSocial(p)) return p
+        return null
+    }
+
+    /** Takes the time since [activeSince] off the session of the app being counted. */
+    private fun commit() {
+        val a = active ?: return
+        val p = prefs
+        if (p.contains("left_$a") && p.getLong("close_$a", 0) == 0L) {
+            val left = p.getLong("left_$a", 0) - (now - activeSince)
+            p.edit().putLong("left_$a", left).apply()
+        }
+        activeSince = now
+    }
+
+    private fun updateActive() {
+        val a = currentActive()
+        if (a == active) return
+        commit()
+        active = a
+        activeSince = now
+    }
+
+    private fun remaining(pkg: String): Long {
+        val left = prefs.getLong("left_$pkg", 0)
+        return if (active == pkg) left - (now - activeSince) else left
+    }
+
+    /** Moves every running session forward: time's up, closing, cooldown, focus hours. */
     private fun tick() {
         h.removeCallbacks(tickR)
+        Mono.applyGray(svc)
         val p = prefs
         if (!on()) {
             val e = p.edit()
             for (pkg in Mono.SOCIAL.keys) {
-                e.remove("end_$pkg").remove("close_$pkg").remove("closed_$pkg")
+                e.remove("left_$pkg").remove("sday_$pkg").remove("close_$pkg").remove("closed_$pkg")
                 nm.cancel(nid(pkg))
             }
             e.apply()
+            active = null
             return
         }
+        updateActive()
+        val today = Mono.startOfDay(now)
         var next = Long.MAX_VALUE
         for (pkg in Mono.SOCIAL.keys) {
-            val end = p.getLong("end_$pkg", 0)
-            if (end == 0L) continue
             val closeAt = p.getLong("close_$pkg", 0)
-            if (closeAt == 0L) {
-                if (now < end) { next = minOf(next, end); continue }
-                if (fg == pkg) {
-                    p.edit().putLong("close_$pkg", now + grace).apply()
-                    notifyTimeUp(pkg)
-                    next = minOf(next, now + grace)
-                } else finish(pkg, end)
-            } else {
-                if (now < closeAt) { next = minOf(next, closeAt); continue }
-                finish(pkg, closeAt)
-                if (fg == pkg) {
-                    goHome()
-                    showCard("Time's up on ${name(pkg)}", "You can open it again at ${Mono.hhmm(Mono.cooldownEnd(svc, closeAt))}")
+            if (closeAt > 0) {
+                val inExtend = fg == svc.packageName && fgClass == ExtendActivity::class.java.name
+                when {
+                    now >= closeAt -> {
+                        finish(pkg, closeAt)
+                        if (active == pkg) {
+                            evict(pkg)
+                            showCard("Time's up on ${name(pkg)}", "You can open it again at ${Mono.hhmm(Mono.cooldownEnd(svc, closeAt))}")
+                        }
+                    }
+                    // Left the app during the last 5 minutes: it counts as closed now.
+                    active != pkg && !inExtend -> finish(pkg, now)
+                    else -> next = minOf(next, closeAt)
                 }
+                continue
             }
+            if (!p.contains("left_$pkg")) continue
+            if (p.getLong("sday_$pkg", today) != today && active != pkg) {
+                p.edit().remove("left_$pkg").remove("sday_$pkg").apply()
+                continue
+            }
+            if (active != pkg) continue
+            val rem = remaining(pkg)
+            if (rem <= 0) {
+                commit()
+                p.edit().putLong("close_$pkg", now + grace).apply()
+                notifyTimeUp(pkg)
+                showTimeUp(pkg)
+                next = minOf(next, now + grace)
+            } else next = minOf(next, now + rem)
         }
+        // Focus hours can start while a social app is open, and the screen color follows them.
+        val a = active
+        if (a != null) {
+            val f = Mono.focusNow(svc)
+            if (f != null) {
+                evict(a)
+                showCard("Focus hours", "Social apps open again at ${Mono.hhmm(f.endAfter(now))}")
+            }
+            next = minOf(next, now + 30_000L)
+        }
+        if (Mono.focusOn(svc) || p.getBoolean("gray_by_mono", false)) next = minOf(next, now + 30_000L)
         if (next != Long.MAX_VALUE) h.postDelayed(tickR, (next - now).coerceIn(500L, 30_000L))
     }
 
     private fun finish(pkg: String, at: Long) {
-        prefs.edit().remove("end_$pkg").remove("close_$pkg").putLong("closed_$pkg", at).apply()
+        prefs.edit().remove("left_$pkg").remove("sday_$pkg").remove("close_$pkg").putLong("closed_$pkg", at).apply()
         nm.cancel(nid(pkg))
+        if (timeUp?.tag == pkg) dismissTimeUp()
     }
 
-    private fun start(pkg: String, minutes: Int) {
-        prefs.edit().putLong("end_$pkg", now + minutes * 60_000L)
+    private fun startSession(pkg: String, minutes: Int) {
+        prefs.edit().putLong("left_$pkg", minutes * 60_000L).putLong("sday_$pkg", Mono.startOfDay(now))
             .remove("close_$pkg").remove("closed_$pkg").apply()
+        active = null
         tick()
+    }
+
+    // ---------- Sending an app away ----------
+
+    /**
+     * Pauses its video first, so it doesn't jump into a floating window on the way out.
+     * A floating window is brought back to full screen, where the usual rules send it home.
+     */
+    private fun evict(pkg: String) {
+        if (SystemClock.elapsedRealtime() - lastEvict < 600) return
+        lastEvict = SystemClock.elapsedRealtime()
+        pauseMedia(pkg)
+        if (fg == pkg) {
+            h.postDelayed({ goHome() }, 250)
+        } else if (pip == pkg) {
+            h.postDelayed({
+                val i = svc.packageManager.getLaunchIntentForPackage(pkg)
+                if (i != null) try { svc.startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (_: Exception) {}
+            }, 250)
+        }
+    }
+
+    private fun pauseMedia(pkg: String) {
+        var done = false
+        if (Mono.hasListener(svc)) try {
+            val msm = svc.getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
+            for (c in msm.getActiveSessions(ComponentName(svc, MediaListener::class.java))) {
+                if (c.packageName == pkg) { c.transportControls.pause(); done = true }
+            }
+        } catch (_: Exception) {}
+        if (!done && am.isMusicActive) try {
+            am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE))
+            am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE))
+        } catch (_: Exception) {}
     }
 
     private fun goHome() = svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
@@ -175,25 +359,57 @@ class SocialGuard(private val svc: AccessibilityService) {
         } catch (_: Exception) {}
     }
 
-    // ---------- "How long are you staying?" ----------
+    // ---------- Overlays ----------
 
     private fun navBarHeight(): Int {
         val id = svc.resources.getIdentifier("navigation_bar_height", "dimen", "android")
         return if (id > 0) svc.resources.getDimensionPixelSize(id) else 0
     }
 
+    private fun overlayLp() = WindowManager.LayoutParams(
+        WindowManager.LayoutParams.MATCH_PARENT,
+        WindowManager.LayoutParams.MATCH_PARENT,
+        WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+        PixelFormat.TRANSLUCENT
+    )
+
+    private fun sheetView(): LinearLayout = LinearLayout(svc).apply {
+        orientation = LinearLayout.VERTICAL
+        isClickable = true
+        setPadding(ui.dp(28), ui.dp(14), ui.dp(28), ui.dp(26) + navBarHeight())
+        background = GradientDrawable().apply {
+            val r = ui.dpf(28f)
+            cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
+            setColor(Color.BLACK)
+            setStroke(ui.dp(1), Color.rgb(42, 42, 42))
+        }
+        val handle = View(svc).apply {
+            background = GradientDrawable().apply { cornerRadius = ui.dpf(2f); setColor(Color.rgb(58, 58, 58)) }
+        }
+        addView(handle, LinearLayout.LayoutParams(ui.dp(36), ui.dp(4)).apply { gravity = Gravity.CENTER_HORIZONTAL })
+    }
+
+    private fun wrapLp(top: Int) = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = ui.dp(top) }
+    private fun matchLp(top: Int) = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = ui.dp(top) }
+
+    /** A root that turns the back key into [onBack]. */
+    private fun backRoot(onBack: () -> Unit) = object : FrameLayout(svc) {
+        override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+            if (event.keyCode == KeyEvent.KEYCODE_BACK) {
+                if (event.action == KeyEvent.ACTION_UP) onBack()
+                return true
+            }
+            return super.dispatchKeyEvent(event)
+        }
+    }
+
+    // ---------- Pause, then "How long are you staying?" ----------
+
     private fun showPrompt(pkg: String) {
         dismissPrompt(false)
         promptPkg = pkg
-        val root = object : FrameLayout(svc) {
-            override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-                if (event.keyCode == KeyEvent.KEYCODE_BACK) {
-                    if (event.action == KeyEvent.ACTION_UP) neverMind()
-                    return true
-                }
-                return super.dispatchKeyEvent(event)
-            }
-        }
+        val root = backRoot { neverMind() }
         val dimView = View(svc).apply {
             setBackgroundColor(Color.BLACK)
             alpha = 0f
@@ -201,26 +417,36 @@ class SocialGuard(private val svc: AccessibilityService) {
         }
         root.addView(dimView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
-        val sheet = LinearLayout(svc).apply {
+        // Stage 1: five seconds to breathe.
+        val pause = LinearLayout(svc).apply {
             orientation = LinearLayout.VERTICAL
-            isClickable = true
-            setPadding(ui.dp(28), ui.dp(14), ui.dp(28), ui.dp(26) + navBarHeight())
-            background = GradientDrawable().apply {
-                val r = ui.dpf(28f)
-                cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
-                setColor(Color.BLACK)
-                setStroke(ui.dp(1), Color.rgb(42, 42, 42))
-            }
+            gravity = Gravity.CENTER_HORIZONTAL
         }
-        val handle = View(svc).apply {
-            background = GradientDrawable().apply { cornerRadius = ui.dpf(2f); setColor(Color.rgb(58, 58, 58)) }
+        val breath = BreathCircle(svc)
+        pause.addView(breath, LinearLayout.LayoutParams(ui.dp(190), ui.dp(190)))
+        pause.addView(ui.tv("Breathe in, breathe out.", 15f, ui.gray, ui.semi).apply { gravity = Gravity.CENTER }, wrapLp(30))
+        root.addView(pause, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
+        val why = LinearLayout(svc).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(ui.dp(40), 0, ui.dp(40), ui.dp(34) + navBarHeight())
         }
-        sheet.addView(handle, LinearLayout.LayoutParams(ui.dp(36), ui.dp(4)).apply { gravity = Gravity.CENTER_HORIZONTAL })
-        sheet.addView(ui.tv(name(pkg).uppercase(), 11f, ui.gray).apply { letterSpacing = 0.25f },
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = ui.dp(20) })
-        sheet.addView(ui.tv("How long are you staying?", 25f, ui.white),
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = ui.dp(4) })
+        why.addView(ui.tv("A short pause before ${name(pkg)}, so opening it is a choice and not a reflex.", 13f, ui.dim, ui.light).apply {
+            gravity = Gravity.CENTER
+            setLineSpacing(0f, 1.25f)
+        })
+        why.addView(ui.tv("never mind", 15f, ui.gray, ui.semi).apply {
+            gravity = Gravity.CENTER
+            setPadding(ui.dp(20), ui.dp(16), ui.dp(20), ui.dp(4))
+            setOnClickListener { neverMind() }
+        }, wrapLp(6))
+        root.addView(why, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
 
+        // Stage 2: the sheet.
+        val sheet = sheetView()
+        sheet.addView(ui.tv(name(pkg).uppercase(), 11f, ui.gray).apply { letterSpacing = 0.25f }, wrapLp(20))
+        sheet.addView(ui.tv("How long are you staying?", 25f, ui.white), wrapLp(4))
+        sheet.addView(ui.tv("Only time in the app counts.", 13f, ui.dim, ui.light), wrapLp(4))
         val row = LinearLayout(svc).apply { orientation = LinearLayout.HORIZONTAL }
         val chips = mutableListOf<View>()
         listOf(10, 20, 40).forEachIndexed { i, m ->
@@ -234,7 +460,7 @@ class SocialGuard(private val svc: AccessibilityService) {
                 setOnClickListener {
                     background = ui.pillBg(true, 18)
                     for (k in 0 until childCount) (getChildAt(k) as? TextView)?.setTextColor(Color.BLACK)
-                    start(pkg, m)
+                    startSession(pkg, m)
                     dismissPrompt(true)
                 }
             }
@@ -243,54 +469,57 @@ class SocialGuard(private val svc: AccessibilityService) {
             })
             chips += chip
         }
-        sheet.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = ui.dp(24) })
-
+        sheet.addView(row, matchLp(22))
         val never = ui.tv("never mind", 15f, ui.gray, ui.semi).apply {
             gravity = Gravity.CENTER
             setPadding(0, ui.dp(16), 0, ui.dp(4))
             setOnClickListener { neverMind() }
         }
-        sheet.addView(never, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = ui.dp(8) })
-
+        sheet.addView(never, matchLp(8))
         root.addView(sheet, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
 
-        val lp = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-            PixelFormat.TRANSLUCENT
-        )
-        try { wm.addView(root, lp) } catch (_: Exception) { promptPkg = null; return }
+        try { wm.addView(root, overlayLp()) } catch (_: Exception) { promptPkg = null; return }
         prompt = root
         root.tag = arrayOf(dimView, sheet)
 
         sheet.visibility = View.INVISIBLE
         never.alpha = 0f
         chips.forEach { it.alpha = 0f }
+        pause.alpha = 0f
+        why.alpha = 0f
         root.viewTreeObserver.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
             override fun onPreDraw(): Boolean {
                 root.viewTreeObserver.removeOnPreDrawListener(this)
-                dimView.animate().alpha(0.6f).setDuration(260).start()
-                sheet.translationY = sheet.height.toFloat()
-                sheet.visibility = View.VISIBLE
-                sheet.animate().translationY(0f).setDuration(320).setInterpolator(DecelerateInterpolator(2f)).start()
-                chips.forEachIndexed { i, c ->
-                    c.translationY = ui.dpf(18f)
-                    c.scaleX = 0.92f; c.scaleY = 0.92f
-                    c.animate().alpha(1f).translationY(0f).scaleX(1f).scaleY(1f)
-                        .setStartDelay(150L + i * 70L).setDuration(300)
-                        .setInterpolator(OvershootInterpolator(1.4f)).start()
+                dimView.animate().alpha(0.94f).setDuration(260).start()
+                pause.animate().alpha(1f).setDuration(300).start()
+                why.animate().alpha(1f).setStartDelay(200).setDuration(300).start()
+                breath.run(5000) {
+                    if (prompt !== root) return@run
+                    pause.animate().alpha(0f).scaleX(0.9f).scaleY(0.9f).setDuration(220).start()
+                    why.animate().alpha(0f).setStartDelay(0).setDuration(180).start()
+                    dimView.animate().alpha(0.6f).setDuration(300).start()
+                    sheet.translationY = sheet.height.toFloat()
+                    sheet.visibility = View.VISIBLE
+                    sheet.animate().translationY(0f).setStartDelay(120).setDuration(320).setInterpolator(DecelerateInterpolator(2f)).start()
+                    chips.forEachIndexed { i, c ->
+                        c.translationY = ui.dpf(18f)
+                        c.scaleX = 0.92f; c.scaleY = 0.92f
+                        c.animate().alpha(1f).translationY(0f).scaleX(1f).scaleY(1f)
+                            .setStartDelay(270L + i * 70L).setDuration(300)
+                            .setInterpolator(OvershootInterpolator(1.4f)).start()
+                    }
+                    never.animate().alpha(1f).setStartDelay(500).setDuration(220).start()
                 }
-                never.animate().alpha(1f).setStartDelay(380).setDuration(220).start()
                 return true
             }
         })
     }
 
     private fun neverMind() {
+        lastNeverMind = SystemClock.elapsedRealtime()
+        val pkg = promptPkg
         dismissPrompt(true)
-        goHome()
+        if (pkg != null) { lastEvict = 0; evict(pkg) } else goHome()
     }
 
     private fun dismissPrompt(animate: Boolean) {
@@ -303,12 +532,68 @@ class SocialGuard(private val svc: AccessibilityService) {
             try { wm.removeView(root) } catch (_: Exception) {}
             return
         }
-        val (dimView, sheet) = parts
-        dimView.animate().alpha(0f).setStartDelay(0).setDuration(220).start()
-        sheet.animate().translationY(sheet.height.toFloat()).setStartDelay(0).setDuration(240)
-            .setInterpolator(AccelerateInterpolator())
-            .withEndAction { try { wm.removeView(root) } catch (_: Exception) {} }
-            .start()
+        root.animate().alpha(0f).setDuration(240).withEndAction { try { wm.removeView(root) } catch (_: Exception) {} }.start()
+    }
+
+    // ---------- Time's up ----------
+
+    private fun showTimeUp(pkg: String) {
+        dismissTimeUp()
+        val root = backRoot { dismissTimeUp() }
+        root.tag = pkg
+        val dimView = View(svc).apply {
+            setBackgroundColor(Color.BLACK)
+            alpha = 0f
+            setOnClickListener { dismissTimeUp() }
+        }
+        root.addView(dimView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        val sheet = sheetView()
+        sheet.addView(ui.tv(name(pkg).uppercase(), 11f, ui.gray).apply { letterSpacing = 0.25f }, wrapLp(20))
+        sheet.addView(ui.tv("Time's up", 25f, ui.white), wrapLp(4))
+        sheet.addView(ui.tv("${name(pkg)} closes in 5 minutes.", 15f, Color.rgb(185, 185, 185), ui.light), wrapLp(10))
+        sheet.addView(ui.tv("Close now", 16f, Color.BLACK).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, ui.dp(15), 0, ui.dp(15))
+            background = ui.pillBg(true, 26)
+            setOnClickListener {
+                dismissTimeUp()
+                finish(pkg, now)
+                lastEvict = 0
+                evict(pkg)
+            }
+        }, matchLp(26))
+        sheet.addView(ui.tv("I need more time", 15f, ui.gray, ui.semi).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, ui.dp(16), 0, ui.dp(4))
+            setOnClickListener {
+                dismissTimeUp()
+                try {
+                    svc.startActivity(Intent(svc, ExtendActivity::class.java)
+                        .putExtra("pkg", pkg)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
+                } catch (_: Exception) {}
+            }
+        }, matchLp(6))
+        root.addView(sheet, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
+        try { wm.addView(root, overlayLp()) } catch (_: Exception) { return }
+        timeUp = root
+        sheet.visibility = View.INVISIBLE
+        root.viewTreeObserver.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
+            override fun onPreDraw(): Boolean {
+                root.viewTreeObserver.removeOnPreDrawListener(this)
+                dimView.animate().alpha(0.6f).setDuration(260).start()
+                sheet.translationY = sheet.height.toFloat()
+                sheet.visibility = View.VISIBLE
+                sheet.animate().translationY(0f).setDuration(320).setInterpolator(DecelerateInterpolator(2f)).start()
+                return true
+            }
+        })
+    }
+
+    private fun dismissTimeUp() {
+        val root = timeUp ?: return
+        timeUp = null
+        root.animate().alpha(0f).setDuration(200).withEndAction { try { wm.removeView(root) } catch (_: Exception) {} }.start()
     }
 
     // ---------- Small card at the bottom ----------
@@ -354,5 +639,48 @@ class SocialGuard(private val svc: AccessibilityService) {
         val c = (v as FrameLayout).getChildAt(0)
         c.animate().alpha(0f).translationY(ui.dpf(40f)).setDuration(220)
             .withEndAction { try { wm.removeView(v) } catch (_: Exception) {} }.start()
+    }
+}
+
+/** A ring that swells and settles once, with the seconds left in the middle. */
+class BreathCircle(ctx: Context) : View(ctx) {
+    private val d = ctx.resources.displayMetrics.density
+    private val sd = ctx.resources.displayMetrics.scaledDensity
+    private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; color = Color.rgb(120, 120, 120) }
+    private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = Color.rgb(28, 28, 28) }
+    private val txt = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textAlign = Paint.Align.CENTER
+        typeface = ctx.resources.getFont(R.font.assistant_bold)
+    }
+    private var t = 0f
+    private var total = 5000L
+
+    fun run(ms: Long, done: () -> Unit) {
+        total = ms
+        android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = ms
+            interpolator = android.view.animation.LinearInterpolator()
+            addUpdateListener { t = it.animatedValue as Float; invalidate() }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) = done()
+            })
+            start()
+        }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val cx = width / 2f; val cy = height / 2f
+        val maxR = minOf(width, height) / 2f - 2 * d
+        // In for the first half, out for the second.
+        val k = if (t < 0.5f) t / 0.5f else 1f - (t - 0.5f) / 0.5f
+        val ease = (1 - Math.cos(Math.PI * k).toFloat()) / 2f
+        val r = maxR * (0.55f + 0.45f * ease)
+        canvas.drawCircle(cx, cy, r, fill)
+        ring.strokeWidth = 1.5f * d
+        canvas.drawCircle(cx, cy, r, ring)
+        val left = kotlin.math.ceil((1f - t) * total / 1000f).toInt().coerceAtLeast(1)
+        txt.textSize = 44 * sd
+        canvas.drawText("$left", cx, cy - (txt.descent() + txt.ascent()) / 2f, txt)
     }
 }
