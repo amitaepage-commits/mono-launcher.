@@ -39,11 +39,11 @@ import android.widget.TextView
  * picture-in-picture window), closes it when time is up and blocks it during
  * the cooldown and during focus hours. Runs inside the Mono volume accessibility service.
  *
- * State per app, in prefs:
- *  left_<pkg>   time left in the session, in ms, as of the last time the app went out of view
- *  sday_<pkg>   the day the session started (leftovers don't carry over to the next day)
- *  close_<pkg>  set when time ran out with the app open: it closes at this moment (5 min later)
- *  closed_<pkg> when it closed; the cooldown is counted from here with the current setting
+ * One session is shared by all social apps (from 1.61). State in prefs:
+ *  left_social   time left in the session, in ms, as of the last time a social app went out of view
+ *  sday_social   the day the session started (leftovers don't carry over to the next day)
+ *  close_social  set when time ran out with a social app open: they close at this moment (5 min later)
+ *  closed_social when it closed; the cooldown, for all social apps, counts from here
  */
 class SocialGuard(private val svc: AccessibilityService) {
 
@@ -54,6 +54,11 @@ class SocialGuard(private val svc: AccessibilityService) {
     private val h = Handler(Looper.getMainLooper())
     private val prefs get() = Mono.prefs(svc)
     private val grace = 5 * 60_000L
+    private val LEFT = Mono.LEFT
+    private val SDAY = Mono.SDAY
+    private val CLOSE = Mono.CLOSE
+    private val CLOSED = Mono.CLOSED
+    private val NID = Mono.LIMIT_NID
 
     private var fg: String? = null
     private var fgClass: String? = null
@@ -75,9 +80,17 @@ class SocialGuard(private val svc: AccessibilityService) {
     private val now get() = System.currentTimeMillis()
 
     fun start() {
-        // 1.2 kept a wall-clock end time; it doesn't mean anything now.
-        val e = prefs.edit()
-        for (pkg in Mono.SOCIAL.keys) e.remove("end_$pkg")
+        // 1.2 kept a wall-clock end time, and up to 1.5 each app had its own session.
+        // Now one session is shared by all social apps; a cooldown running on any app carries over.
+        val p = prefs
+        val e = p.edit()
+        var closed = p.getLong(CLOSED, 0)
+        for (pkg in Mono.SOCIAL.keys) {
+            closed = maxOf(closed, p.getLong("closed_$pkg", 0))
+            e.remove("end_$pkg").remove("left_$pkg").remove("sday_$pkg").remove("close_$pkg").remove("closed_$pkg")
+            nm.cancel(2000 + (pkg.hashCode() and 0xfff))
+        }
+        if (closed > 0) e.putLong(CLOSED, closed)
         e.apply()
         tick()
     }
@@ -138,17 +151,19 @@ class SocialGuard(private val svc: AccessibilityService) {
 
     private fun name(pkg: String) = Mono.SOCIAL[pkg] ?: pkg
 
-    private fun hasSession(pkg: String) = prefs.contains("left_$pkg") || prefs.getLong("close_$pkg", 0) > 0
+    /** A shared session is running (any social app may be open). */
+    @Suppress("UNUSED_PARAMETER")
+    private fun hasSession(pkg: String) = prefs.contains(LEFT) || prefs.getLong(CLOSE, 0) > 0
 
     /** A reason the app can't be open now (cooldown or focus hours), as a card title and line. */
     private fun blocked(pkg: String): Pair<String, String>? {
         val f = Mono.focusNow(svc)
         if (f != null) return "Focus hours" to "Social apps open again at ${Mono.hhmm(f.endAfter(now))}"
-        val closed = prefs.getLong("closed_$pkg", 0)
+        val closed = prefs.getLong(CLOSED, 0)
         if (closed > 0) {
             val until = Mono.cooldownEnd(svc, closed)
-            if (now < until) return "${name(pkg)} is on cooldown" to "You can open it again at ${Mono.hhmm(until)}"
-            prefs.edit().remove("closed_$pkg").apply()
+            if (now < until) return "Social apps are on cooldown" to "You can open them again at ${Mono.hhmm(until)}"
+            prefs.edit().remove(CLOSED).apply()
         }
         return null
     }
@@ -168,9 +183,9 @@ class SocialGuard(private val svc: AccessibilityService) {
         }
         if (hasSession(pkg)) {
             // Back in an app with time left: no question, just how much is left.
-            if (was != pkg && prefs.getLong("close_$pkg", 0) == 0L) {
-                val m = ((remaining(pkg) + 59_999) / 60_000).coerceAtLeast(1)
-                showCard("$m min left on ${name(pkg)}", "Only time in the app counts")
+            if (was != pkg && prefs.getLong(CLOSE, 0) == 0L) {
+                val m = ((remaining() + 59_999) / 60_000).coerceAtLeast(1)
+                showCard("$m min left on social apps", "Shared by all social apps. Only time in them counts")
             }
             return
         }
@@ -210,9 +225,9 @@ class SocialGuard(private val svc: AccessibilityService) {
     private fun commit() {
         val a = active ?: return
         val p = prefs
-        if (p.contains("left_$a") && p.getLong("close_$a", 0) == 0L) {
-            val left = p.getLong("left_$a", 0) - (now - activeSince)
-            p.edit().putLong("left_$a", left).apply()
+        if (p.contains(LEFT) && p.getLong(CLOSE, 0) == 0L) {
+            val left = p.getLong(LEFT, 0) - (now - activeSince)
+            p.edit().putLong(LEFT, left).apply()
         }
         activeSince = now
     }
@@ -225,9 +240,9 @@ class SocialGuard(private val svc: AccessibilityService) {
         activeSince = now
     }
 
-    private fun remaining(pkg: String): Long {
-        val left = prefs.getLong("left_$pkg", 0)
-        return if (active == pkg) left - (now - activeSince) else left
+    private fun remaining(): Long {
+        val left = prefs.getLong(LEFT, 0)
+        return if (active != null) left - (now - activeSince) else left
     }
 
     /** Moves every running session forward: time's up, closing, cooldown, focus hours. */
@@ -236,12 +251,8 @@ class SocialGuard(private val svc: AccessibilityService) {
         Mono.applyGray(svc)
         val p = prefs
         if (!on()) {
-            val e = p.edit()
-            for (pkg in Mono.SOCIAL.keys) {
-                e.remove("left_$pkg").remove("sday_$pkg").remove("close_$pkg").remove("closed_$pkg")
-                nm.cancel(nid(pkg))
-            }
-            e.apply()
+            p.edit().remove(LEFT).remove(SDAY).remove(CLOSE).remove(CLOSED).apply()
+            nm.cancel(NID)
             active = null
             return
         }
@@ -250,38 +261,36 @@ class SocialGuard(private val svc: AccessibilityService) {
         updateActive()
         val today = Mono.startOfDay(now)
         var next = Long.MAX_VALUE
-        for (pkg in Mono.SOCIAL.keys) {
-            val closeAt = p.getLong("close_$pkg", 0)
-            if (closeAt > 0) {
-                val inExtend = fg == svc.packageName && fgClass == ExtendActivity::class.java.name
-                when {
-                    now >= closeAt -> {
-                        finish(pkg, closeAt)
-                        if (active == pkg) {
-                            evict(pkg)
-                            showCard("Time's up on ${name(pkg)}", "You can open it again at ${Mono.hhmm(Mono.cooldownEnd(svc, closeAt))}")
-                        }
+        // One session shared by all social apps: time on any of them comes off the same pool.
+        val cur = active
+        val closeAt = p.getLong(CLOSE, 0)
+        if (closeAt > 0) {
+            val inExtend = fg == svc.packageName && fgClass == ExtendActivity::class.java.name
+            when {
+                now >= closeAt -> {
+                    finish(closeAt)
+                    if (cur != null) {
+                        evict(cur)
+                        showCard("Time's up on social apps", "You can open them again at ${Mono.hhmm(Mono.cooldownEnd(svc, closeAt))}")
                     }
-                    // Left the app during the last 5 minutes: it counts as closed now.
-                    active != pkg && !inExtend -> finish(pkg, now)
-                    else -> next = minOf(next, closeAt)
                 }
-                continue
+                // Left the social apps during the last 5 minutes: it counts as closed now.
+                cur == null && !inExtend -> finish(now)
+                else -> next = minOf(next, closeAt)
             }
-            if (!p.contains("left_$pkg")) continue
-            if (p.getLong("sday_$pkg", today) != today && active != pkg) {
-                p.edit().remove("left_$pkg").remove("sday_$pkg").apply()
-                continue
+        } else if (p.contains(LEFT)) {
+            if (p.getLong(SDAY, today) != today && cur == null) {
+                p.edit().remove(LEFT).remove(SDAY).apply()
+            } else if (cur != null) {
+                val rem = remaining()
+                if (rem <= 0) {
+                    commit()
+                    p.edit().putLong(CLOSE, now + grace).apply()
+                    notifyTimeUp(cur)
+                    showTimeUp(cur)
+                    next = minOf(next, now + grace)
+                } else next = minOf(next, now + rem)
             }
-            if (active != pkg) continue
-            val rem = remaining(pkg)
-            if (rem <= 0) {
-                commit()
-                p.edit().putLong("close_$pkg", now + grace).apply()
-                notifyTimeUp(pkg)
-                showTimeUp(pkg)
-                next = minOf(next, now + grace)
-            } else next = minOf(next, now + rem)
         }
         // An app that may not be open (cooldown, focus hours) is sent away again every 2 seconds
         // for as long as it is still on screen or in a floating window.
@@ -318,15 +327,17 @@ class SocialGuard(private val svc: AccessibilityService) {
         return found
     }
 
-    private fun finish(pkg: String, at: Long) {
-        prefs.edit().remove("left_$pkg").remove("sday_$pkg").remove("close_$pkg").putLong("closed_$pkg", at).apply()
-        nm.cancel(nid(pkg))
-        if (timeUp?.tag == pkg) dismissTimeUp()
+    /** Ends the shared session; the cooldown, for all social apps, counts from [at]. */
+    private fun finish(at: Long) {
+        prefs.edit().remove(LEFT).remove(SDAY).remove(CLOSE).putLong(CLOSED, at).apply()
+        nm.cancel(NID)
+        dismissTimeUp()
     }
 
+    @Suppress("UNUSED_PARAMETER")
     private fun startSession(pkg: String, minutes: Int) {
-        prefs.edit().putLong("left_$pkg", minutes * 60_000L).putLong("sday_$pkg", Mono.startOfDay(now))
-            .remove("close_$pkg").remove("closed_$pkg").apply()
+        prefs.edit().putLong(LEFT, minutes * 60_000L).putLong(SDAY, Mono.startOfDay(now))
+            .remove(CLOSE).remove(CLOSED).apply()
         Mono.countOpen(svc)
         active = null
         tick()
@@ -370,7 +381,6 @@ class SocialGuard(private val svc: AccessibilityService) {
 
     // ---------- Notification ----------
 
-    private fun nid(pkg: String) = 2000 + (pkg.hashCode() and 0xfff)
 
     private fun notifyTimeUp(pkg: String) {
         try {
@@ -378,11 +388,11 @@ class SocialGuard(private val svc: AccessibilityService) {
                 nm.createNotificationChannel(NotificationChannel("limits", "Social app timer", NotificationManager.IMPORTANCE_HIGH))
             }
             // A countdown timer to the moment the app closes, shown by Android itself.
-            val closeAt = prefs.getLong("close_$pkg", 0).takeIf { it > 0 } ?: (now + grace)
+            val closeAt = prefs.getLong(CLOSE, 0).takeIf { it > 0 } ?: (now + grace)
             val n = Notification.Builder(svc, "limits")
                 .setSmallIcon(R.drawable.ic_stat)
-                .setContentTitle("Time's up on ${name(pkg)}")
-                .setContentText("${name(pkg)} closes when the timer ends.")
+                .setContentTitle("Time's up on social apps")
+                .setContentText("${name(pkg)} and the other social apps close when the timer ends.")
                 .setColor(Color.WHITE)
                 .setWhen(closeAt)
                 .setShowWhen(true)
@@ -391,7 +401,7 @@ class SocialGuard(private val svc: AccessibilityService) {
                 .setTimeoutAfter((closeAt - now).coerceAtLeast(1000L))
                 .setAutoCancel(true)
                 .build()
-            nm.notify(nid(pkg), n)
+            nm.notify(NID, n)
         } catch (_: Exception) {}
     }
 
@@ -445,7 +455,7 @@ class SocialGuard(private val svc: AccessibilityService) {
     private fun showPrompt(pkg: String) {
         dismissPrompt(false)
         promptPkg = pkg
-        // From the third social open of the day, a sentence is typed before the app opens.
+        // From the second social session of the day, a sentence is typed before the app opens.
         val opens = Mono.opensToday(svc)
         val gate = opens >= Mono.FREE_OPENS
         val root = backRoot { neverMind() }
@@ -470,7 +480,7 @@ class SocialGuard(private val svc: AccessibilityService) {
             gravity = Gravity.CENTER_HORIZONTAL
             setPadding(ui.dp(40), 0, ui.dp(40), ui.dp(34) + navBarHeight())
         }
-        val whyText = if (gate) "Social open number ${opens + 1} today. After the pause, type a sentence to open ${name(pkg)}."
+        val whyText = if (gate) "Social session number ${opens + 1} today. After the pause, type a sentence to open ${name(pkg)}."
             else "A short pause before ${name(pkg)}, so opening it is a choice and not a reflex."
         why.addView(ui.tv(whyText, 13f, ui.dim, ui.light).apply {
             gravity = Gravity.CENTER
@@ -606,10 +616,10 @@ class SocialGuard(private val svc: AccessibilityService) {
         sheet.addView(ui.tv(name(pkg).uppercase(), 11f, ui.gray).apply { letterSpacing = 0.25f }, wrapLp(20))
         sheet.addView(ui.tv("Time's up", 25f, ui.white), wrapLp(4))
         // A live countdown to the close, updated every second while the pop-up is up.
-        val closeAt = prefs.getLong("close_$pkg", 0).takeIf { it > 0 } ?: (now + grace)
+        val closeAt = prefs.getLong(CLOSE, 0).takeIf { it > 0 } ?: (now + grace)
         val timer = ui.tv(mmss(closeAt - now), 56f, ui.white).apply { letterSpacing = 0.02f }
         sheet.addView(timer, wrapLp(10))
-        sheet.addView(ui.tv("until ${name(pkg)} closes", 15f, Color.rgb(185, 185, 185), ui.light), wrapLp(0))
+        sheet.addView(ui.tv("until social apps close", 15f, Color.rgb(185, 185, 185), ui.light), wrapLp(0))
         val countdown = object : Runnable {
             override fun run() {
                 if (timeUp == null || timeUp?.tag != pkg) return
@@ -623,7 +633,7 @@ class SocialGuard(private val svc: AccessibilityService) {
             background = ui.pillBg(true, 26)
             setOnClickListener {
                 dismissTimeUp()
-                finish(pkg, now)
+                finish(now)
                 evict(pkg)
             }
         }, matchLp(26))

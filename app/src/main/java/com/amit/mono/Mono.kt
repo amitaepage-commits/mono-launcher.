@@ -39,6 +39,13 @@ object Mono {
 
     fun isSocial(pkg: String?) = pkg != null && SOCIAL.containsKey(pkg)
 
+    // One time limit shared by all social apps: these keys hold its state (see SocialGuard).
+    const val LEFT = "left_social"
+    const val SDAY = "sday_social"
+    const val CLOSE = "close_social"
+    const val CLOSED = "closed_social"
+    const val LIMIT_NID = 2000
+
     fun prefs(c: Context): SharedPreferences = c.getSharedPreferences("mono", Context.MODE_PRIVATE)
 
     // ---------- Settings ----------
@@ -165,10 +172,10 @@ object Mono {
 
     // ---------- Opening social apps ----------
 
-    /** Social opens a day that need nothing typed. From the next one, a sentence is typed first. */
-    const val FREE_OPENS = 2
+    /** Social sessions a day that need nothing typed. From the next one, a sentence is typed first. */
+    const val FREE_OPENS = 1
 
-    /** Social apps opened today (sessions started), all social apps together. */
+    /** Social sessions started today. Switching apps inside a running session doesn't count. */
     fun opensToday(c: Context): Int {
         val p = prefs(c)
         return if (p.getLong("opens_day", 0) == startOfDay(System.currentTimeMillis())) p.getInt("opens_n", 0) else 0

@@ -25,7 +25,7 @@ import android.widget.TextView
 
 /**
  * More time on a social app costs a sentence, typed out by hand.
- * From the third social open of the day, opening one costs a sentence too ("open" mode).
+ * From the second social session of the day, starting one costs a sentence too ("open" mode).
  * The sentence is picked at random each time (from the roasts when Roast mode is on).
  */
 class ExtendActivity : Activity() {
@@ -73,7 +73,7 @@ class ExtendActivity : Activity() {
         col.addView(ui.tv(if (open) "Type this to open it" else "Type this to stay longer", 28f, ui.white), lp(6))
         if (open) {
             val n = intent.getIntExtra("n", Mono.opensToday(this) + 1)
-            col.addView(ui.tv("Social open number $n today. The first ${Mono.FREE_OPENS} each day are free.", 13f, ui.dim, ui.light), lp(6))
+            col.addView(ui.tv("Social session number $n today. Only the first one each day opens without a sentence.", 13f, ui.dim, ui.light), lp(6))
         }
 
         val box = LinearLayout(this).apply {
@@ -194,12 +194,12 @@ class ExtendActivity : Activity() {
             return
         }
         Mono.prefs(this).edit()
-            .putLong("left_$pkg", minutes * 60_000L)
-            .putLong("sday_$pkg", Mono.startOfDay(System.currentTimeMillis()))
-            .remove("close_$pkg").remove("closed_$pkg")
+            .putLong(Mono.LEFT, minutes * 60_000L)
+            .putLong(Mono.SDAY, Mono.startOfDay(System.currentTimeMillis()))
+            .remove(Mono.CLOSE).remove(Mono.CLOSED)
             .apply()
         if (open) Mono.countOpen(this)
-        (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).cancel(2000 + (pkg.hashCode() and 0xfff))
+        (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).cancel(Mono.LIMIT_NID)
         hideKeyboard()
         packageManager.getLaunchIntentForPackage(pkg)?.let {
             try { startActivity(it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (_: Exception) {}
@@ -209,9 +209,9 @@ class ExtendActivity : Activity() {
 
     private fun closeApp() {
         val p = Mono.prefs(this)
-        if (p.getLong("close_$pkg", 0) > 0) {
-            p.edit().remove("left_$pkg").remove("sday_$pkg").remove("close_$pkg")
-                .putLong("closed_$pkg", System.currentTimeMillis()).apply()
+        if (p.getLong(Mono.CLOSE, 0) > 0) {
+            p.edit().remove(Mono.LEFT).remove(Mono.SDAY).remove(Mono.CLOSE)
+                .putLong(Mono.CLOSED, System.currentTimeMillis()).apply()
         }
         hideKeyboard()
         startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
