@@ -377,11 +377,18 @@ class SocialGuard(private val svc: AccessibilityService) {
             if (nm.getNotificationChannel("limits") == null) {
                 nm.createNotificationChannel(NotificationChannel("limits", "Social app timer", NotificationManager.IMPORTANCE_HIGH))
             }
+            // A countdown timer to the moment the app closes, shown by Android itself.
+            val closeAt = prefs.getLong("close_$pkg", 0).takeIf { it > 0 } ?: (now + grace)
             val n = Notification.Builder(svc, "limits")
                 .setSmallIcon(R.drawable.ic_stat)
                 .setContentTitle("Time's up on ${name(pkg)}")
-                .setContentText("It closes in 5 minutes.")
+                .setContentText("${name(pkg)} closes when the timer ends.")
                 .setColor(Color.WHITE)
+                .setWhen(closeAt)
+                .setShowWhen(true)
+                .setUsesChronometer(true)
+                .setChronometerCountDown(true)
+                .setTimeoutAfter((closeAt - now).coerceAtLeast(1000L))
                 .setAutoCancel(true)
                 .build()
             nm.notify(nid(pkg), n)
@@ -598,7 +605,18 @@ class SocialGuard(private val svc: AccessibilityService) {
         val sheet = sheetView()
         sheet.addView(ui.tv(name(pkg).uppercase(), 11f, ui.gray).apply { letterSpacing = 0.25f }, wrapLp(20))
         sheet.addView(ui.tv("Time's up", 25f, ui.white), wrapLp(4))
-        sheet.addView(ui.tv("${name(pkg)} closes in 5 minutes.", 15f, Color.rgb(185, 185, 185), ui.light), wrapLp(10))
+        // A live countdown to the close, updated every second while the pop-up is up.
+        val closeAt = prefs.getLong("close_$pkg", 0).takeIf { it > 0 } ?: (now + grace)
+        val timer = ui.tv(mmss(closeAt - now), 56f, ui.white).apply { letterSpacing = 0.02f }
+        sheet.addView(timer, wrapLp(10))
+        sheet.addView(ui.tv("until ${name(pkg)} closes", 15f, Color.rgb(185, 185, 185), ui.light), wrapLp(0))
+        val countdown = object : Runnable {
+            override fun run() {
+                if (timeUp == null || timeUp?.tag != pkg) return
+                timer.text = mmss(closeAt - System.currentTimeMillis())
+                h.postDelayed(this, 1000L - System.currentTimeMillis() % 1000L)
+            }
+        }
         sheet.addView(ui.tv("Close now", 16f, Color.BLACK).apply {
             gravity = Gravity.CENTER
             setPadding(0, ui.dp(15), 0, ui.dp(15))
@@ -624,6 +642,7 @@ class SocialGuard(private val svc: AccessibilityService) {
         root.addView(sheet, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
         try { wm.addView(root, overlayLp()) } catch (_: Exception) { return }
         timeUp = root
+        h.post(countdown)
         sheet.visibility = View.INVISIBLE
         root.viewTreeObserver.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
             override fun onPreDraw(): Boolean {
@@ -635,6 +654,11 @@ class SocialGuard(private val svc: AccessibilityService) {
                 return true
             }
         })
+    }
+
+    private fun mmss(ms: Long): String {
+        val s = ((ms + 999) / 1000).coerceAtLeast(0)
+        return "%d:%02d".format(s / 60, s % 60)
     }
 
     private fun dismissTimeUp() {

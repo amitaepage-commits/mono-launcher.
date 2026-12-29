@@ -222,8 +222,8 @@ class SettingsActivity : Activity() {
         }, lp(top = 4))
 
         group("COOLDOWN AFTER")
-        val cd = Mono.COOLDOWNS.indexOf(Mono.cooldownMin(this)).let { if (it < 0) 1 else it }
-        col.addView(ui.chipRows(Mono.COOLDOWNS.map { Mono.cooldownLabel(it) }, cd, 3) {
+        val cd = Mono.COOLDOWNS.indexOf(Mono.cooldownMin(this)).let { if (it < 0) Mono.COOLDOWNS.indexOf(30) else it }
+        col.addView(ui.chipRows(Mono.COOLDOWNS.map { Mono.cooldownLabel(it) }, cd, 4) {
             prefs.edit().putInt("cooldown_min", Mono.COOLDOWNS[it]).apply(); render()
         }, lp(top = 14))
 

@@ -43,8 +43,8 @@ object Mono {
 
     // ---------- Settings ----------
 
-    /** Cooldown choices in minutes; -1 means until the end of the day. Minimum is 15. */
-    val COOLDOWNS = listOf(15, 30, 60, 120, 300, -1)
+    /** Cooldown choices in minutes; -1 means until the end of the day. Minimum is 5. */
+    val COOLDOWNS = listOf(5, 15, 30, 60, 120, 300, -1)
     val GOALS = listOf(60, 90, 120, 180, 240, 300)
 
     fun cooldownLabel(m: Int) = when {
@@ -57,7 +57,7 @@ object Mono {
 
     fun cooldownMin(c: Context): Int {
         val m = prefs(c).getInt("cooldown_min", 30)
-        return if (m == -1) -1 else m.coerceAtLeast(15)
+        return if (m == -1) -1 else m.coerceAtLeast(5)
     }
 
     fun goalMin(c: Context): Int = prefs(c).getInt("goal_min", 120).coerceAtLeast(15)
