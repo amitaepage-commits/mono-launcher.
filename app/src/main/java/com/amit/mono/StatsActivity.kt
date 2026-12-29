@@ -133,6 +133,9 @@ class StatsActivity : Activity() {
         side.addView(ui.tv("goal ${Mono.dur(goal.toLong())}", 13f, ui.dim, ui.light))
         top.addView(side)
         col.addView(top, lp(top = 8))
+        if (Mono.roastOn(this)) {
+            col.addView(ui.tv(Mono.gradeRoast(Mono.grade(weekRatio)), 14f, ui.gray, ui.semi), lp(top = 6))
+        }
 
         // Streak of days under the goal, counted in the background.
         val streakTv = ui.tv("", 13f, ui.gray, ui.semi).apply { letterSpacing = 0.02f }

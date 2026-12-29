@@ -217,8 +217,32 @@ object Mono {
         Line("I'm such a little Jeffrey", note = "this one's for Hamza"),
         Line("My ancestors are laughing at me right now"),
         Line("I drink matcha and wear quarter zips", "I drink matcha and wear quarter zips \uD83E\uDD40"),
-        Line("Fuck me and my granny")
+        Line("Fuck me and my granny"),
+        Line("I refresh the feed more than I refresh my life"),
+        Line("My screen time report is my longest relationship"),
+        Line("I've watched 400 videos and learned nothing"),
+        Line("I'm one more scroll away from greatness. I'm not."),
+        Line("My battery dies before my excuses do"),
+        Line("I scroll like it's a paid job"),
+        Line("The algorithm knows me better than I do"),
+        Line("I have unread goals and I read every comment"),
+        Line("Even the ads are tired of seeing me"),
+        Line("I said five minutes an hour ago")
     )
+
+    fun roastOn(c: Context) = prefs(c).getBoolean("roast_on", false)
+
+    /** Roast mode's line under the weekly grade, aimed at the scrolling only. */
+    fun gradeRoast(grade: String): String = when (grade) {
+        "A+" -> "who are you and what did you do with the real you?"
+        "A" -> "okay, we see you. don't let it go to your head."
+        "B+" -> "almost a functioning human."
+        "B" -> "the feed is winning, but barely."
+        "C+" -> "mid. like your For You page."
+        "C" -> "your screen time has screen time."
+        "D" -> "your thumb has a six pack."
+        else -> "I am a zero"
+    }
 
     /** The list to type from now: the roasts when Roast mode is on. */
     fun lines(c: Context): List<Line> = if (prefs(c).getBoolean("roast_on", false)) ROASTS else SENTENCES

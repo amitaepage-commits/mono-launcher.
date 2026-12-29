@@ -473,7 +473,8 @@ class SocialGuard(private val svc: AccessibilityService) {
         }
         val breath = BreathCircle(svc)
         pause.addView(breath, LinearLayout.LayoutParams(ui.dp(190), ui.dp(190)))
-        pause.addView(ui.tv("Breathe in, breathe out.", 15f, ui.gray, ui.semi).apply { gravity = Gravity.CENTER }, wrapLp(30))
+        val breatheText = if (Mono.roastOn(svc)) "breathe. or don't, we don't care." else "Breathe in, breathe out."
+        pause.addView(ui.tv(breatheText, 15f, ui.gray, ui.semi).apply { gravity = Gravity.CENTER }, wrapLp(30))
         root.addView(pause, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
         val why = LinearLayout(svc).apply {
             orientation = LinearLayout.VERTICAL
@@ -619,7 +620,9 @@ class SocialGuard(private val svc: AccessibilityService) {
         val closeAt = prefs.getLong(CLOSE, 0).takeIf { it > 0 } ?: (now + grace)
         val timer = ui.tv(mmss(closeAt - now), 56f, ui.white).apply { letterSpacing = 0.02f }
         sheet.addView(timer, wrapLp(10))
-        sheet.addView(ui.tv("until social apps close", 15f, Color.rgb(185, 185, 185), ui.light), wrapLp(0))
+        sheet.addView(ui.tv(
+            if (Mono.roastOn(svc)) "5 minutes. then it's back to your actual life. scary, we know." else "until social apps close",
+            15f, Color.rgb(185, 185, 185), ui.light).apply { setLineSpacing(0f, 1.2f) }, wrapLp(0))
         val countdown = object : Runnable {
             override fun run() {
                 if (timeUp == null || timeUp?.tag != pkg) return
