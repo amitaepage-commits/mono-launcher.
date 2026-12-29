@@ -337,9 +337,6 @@ object Mono {
         Settings.Secure.getString(c.contentResolver, "enabled_notification_listeners")
             ?.contains(c.packageName + "/") == true
 
-    fun hasLocation(c: Context): Boolean =
-        c.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
-
     fun hasPostNotif(c: Context): Boolean =
         Build.VERSION.SDK_INT < 33 ||
             c.checkSelfPermission("android.permission.POST_NOTIFICATIONS") == PackageManager.PERMISSION_GRANTED

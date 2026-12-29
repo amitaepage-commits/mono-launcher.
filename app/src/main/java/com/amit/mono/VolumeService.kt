@@ -107,6 +107,32 @@ class VolumeService : AccessibilityService() {
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).roundToInt()
 
+    /** The whole screen as it is now (turned sideways in a full-screen video too), bars and cutout included. */
+    private fun screen(): android.graphics.Rect {
+        if (Build.VERSION.SDK_INT >= 30) {
+            try { return android.graphics.Rect(wm.maximumWindowMetrics.bounds) } catch (_: Exception) {}
+        }
+        val m = android.util.DisplayMetrics()
+        @Suppress("DEPRECATION") wm.defaultDisplay.getRealMetrics(m)
+        return android.graphics.Rect(0, 0, m.widthPixels, m.heightPixels)
+    }
+
+    /**
+     * Lays an overlay over the whole screen, ignoring the status bar, navigation bar and camera cutout.
+     * Without this a full-screen video pushed Mono's panel off center.
+     */
+    private fun fullScreen(lp: WindowManager.LayoutParams) {
+        if (Build.VERSION.SDK_INT >= 30) {
+            lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            lp.fitInsetsTypes = 0
+        } else {
+            lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
+    }
+
+    /** Height of the big bars: shorter when the screen is turned sideways. */
+    private var barH = 0
+
     private val font: Typeface by lazy { resources.getFont(R.font.assistant_bold) }
 
     override fun onServiceConnected() {
@@ -151,10 +177,15 @@ class VolumeService : AccessibilityService() {
                 // Android's own key repeats are ignored; Mono runs its own steady repeat.
                 if (event.repeatCount > 0) return true
                 if (closing && expanded) return true
-                step(dir)
-                startRepeat(dir)
+                // Answer Android right away and do the work just after. If the answer is slow
+                // (building the panel over a full-screen video), Android gives the key to the
+                // phone's own volume bar, which is why Samsung's bar sometimes showed up instead.
+                handler.post {
+                    step(dir)
+                    startRepeat(dir)
+                }
             }
-            KeyEvent.ACTION_UP -> stopRepeat()
+            KeyEvent.ACTION_UP -> handler.post { stopRepeat() }
         }
         return true
     }
@@ -232,13 +263,17 @@ class VolumeService : AccessibilityService() {
             overlayType(),
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         ).apply {
             // Level with the volume keys, which sit in the upper part of the right edge.
+            // Sideways (full-screen video) the screen is short, so the bar is kept on it.
             gravity = Gravity.END or Gravity.TOP
             x = offX
-            y = (resources.displayMetrics.heightPixels * 0.27f).roundToInt() - dp(81)
+            val h = screen().height()
+            y = ((h * 0.27f).roundToInt() - dp(81)).coerceIn(dp(8), (h - dp(170)).coerceAtLeast(dp(8)))
+            fullScreen(this)
         }
         wm.addView(root, lp)
         panel = root
@@ -287,7 +322,10 @@ class VolumeService : AccessibilityService() {
             clipToPadding = false
         }
         // Fixed-width columns so all four bars always fit and stay centered
-        val colW = minOf(dp(70), (resources.displayMetrics.widthPixels - dp(24)) / allStreams.size)
+        val scr = screen()
+        val colW = minOf(dp(70), (scr.width() - dp(24)) / allStreams.size)
+        // The bars, label and Do Not Disturb button take about 110dp besides the bars themselves.
+        barH = minOf(dp(230), (scr.height() - dp(150)).coerceAtLeast(dp(120)))
         val barW = minOf(dp(50), colW - dp(12))
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -304,7 +342,7 @@ class VolumeService : AccessibilityService() {
             }
             val bar = Bar(this, stream)
             bars[stream] = bar
-            c.addView(bar, LinearLayout.LayoutParams(barW, dp(230)))
+            c.addView(bar, LinearLayout.LayoutParams(barW, barH))
             val label = TextView(this).apply {
                 text = name
                 textSize = 9f
@@ -356,9 +394,15 @@ class VolumeService : AccessibilityService() {
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
             overlayType(),
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_DIM_BEHIND,
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                WindowManager.LayoutParams.FLAG_DIM_BEHIND,
             PixelFormat.TRANSLUCENT
         ).apply {
+            // Exactly the screen's size, so the bars are centered in it.
+            width = scr.width()
+            height = scr.height()
+            gravity = Gravity.TOP or Gravity.START
+            fullScreen(this)
             dimAmount = 0f
             if (Build.VERSION.SDK_INT >= 31) {
                 flags = flags or WindowManager.LayoutParams.FLAG_BLUR_BEHIND
@@ -385,9 +429,9 @@ class VolumeService : AccessibilityService() {
             val loc = IntArray(2)
             mediaBar.getLocationOnScreen(loc)
             val sx = dp(38).toFloat() / mediaBar.width.coerceAtLeast(1)
-            val sy = dp(150).toFloat() / dp(230)
+            val sy = dp(150).toFloat() / barH.coerceAtLeast(1)
             val dx = compactLoc[0] - loc[0] + (dp(38) - mediaBar.width) / 2f
-            val dy = compactLoc[1] - loc[1] + (dp(150) - dp(230)) / 2f
+            val dy = compactLoc[1] - loc[1] + (dp(150) - barH) / 2f
             columns.forEachIndexed { i, (stream, c) ->
                 c.pivotX = c.width / 2f
                 c.pivotY = mediaBar.height / 2f
@@ -540,9 +584,9 @@ class VolumeService : AccessibilityService() {
             val loc = IntArray(2)
             mediaBar.getLocationOnScreen(loc)
             val sx = dp(38).toFloat() / mediaBar.width.coerceAtLeast(1)
-            val sy = dp(150).toFloat() / dp(230)
+            val sy = dp(150).toFloat() / barH.coerceAtLeast(1)
             val dx = compactLoc[0] - loc[0] + (dp(38) - mediaBar.width) / 2f
-            val dy = compactLoc[1] - loc[1] + (dp(150) - dp(230)) / 2f
+            val dy = compactLoc[1] - loc[1] + (dp(150) - barH) / 2f
             columns.forEach { (stream, c) ->
                 c.pivotX = c.width / 2f
                 c.pivotY = mediaBar.height / 2f

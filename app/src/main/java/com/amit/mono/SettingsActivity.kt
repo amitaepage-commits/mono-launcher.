@@ -134,9 +134,6 @@ class SettingsActivity : Activity() {
 
     private fun homeSummary(): String {
         val parts = mutableListOf(if (prefs.getBoolean("clock_analog", false)) "Analog clock" else "Digital clock")
-        if (prefs.getBoolean("temp_on", false)) {
-            parts += when (prefs.getString("temp_unit", "C")) { "F" -> "Temperature °F"; "K" -> "Temperature K"; else -> "Temperature °C" }
-        }
         if (prefs.getBoolean("music_on", false)) parts += "Music"
         if (prefs.getBoolean("swipe_camera", true)) parts += "Camera swipe"
         return parts.joinToString("  ·  ")
@@ -198,17 +195,6 @@ class SettingsActivity : Activity() {
             setOnClickListener { editQuote() }
         }, lp(top = 4))
         col.addView(ui.tv("tap to edit", 11f, ui.dark))
-
-        group("TEMPERATURE")
-        col.addView(toggleRow("Show next to the date", "temp_on", false) { on ->
-            if (on && !Mono.hasLocation(this)) askLocation()
-        }, lp(top = 8))
-        needs(prefs.getBoolean("temp_on", false) && !Mono.hasLocation(this), "Needs location. Tap to allow.") { askLocation() }
-        val units = listOf("C", "F", "K")
-        val unit = units.indexOf(prefs.getString("temp_unit", "C")).coerceAtLeast(0)
-        col.addView(ui.chipRows(listOf("°C", "°F", "K"), unit, 3) {
-            prefs.edit().putString("temp_unit", units[it]).apply(); render()
-        }, lp(top = 12))
 
         group("MUSIC")
         col.addView(toggleRow("Show what's playing", "music_on", false) { on ->
@@ -420,7 +406,6 @@ class SettingsActivity : Activity() {
         Perm("Mono volume", "Volume panel and app limits", Mono.accessibilityOn(this)) { askAccessibility() },
         Perm("Usage access", "For Stats", Mono.hasUsage(this)) { askUsage() },
         Perm("Notification access", "For the music panel and the quiet inbox", Mono.hasListener(this)) { askListener() },
-        Perm("Location", "For the temperature", Mono.hasLocation(this)) { askLocation() },
         if (Build.VERSION.SDK_INT >= 33) Perm("Notifications", "For \"time's up\"", Mono.hasPostNotif(this)) { askPostNotif() } else null,
         if (prefs.getBoolean("gray_on", false) || Mono.focusOn(this))
             Perm("Black and white", "Screen colors, set up once from a computer", Mono.canGray(this)) { graySetup() } else null
@@ -538,10 +523,6 @@ class SettingsActivity : Activity() {
             try { startActivity(i); return } catch (_: Exception) {}
         }
     }
-
-    private fun askLocation() = MonoSheet.ask(this, "Temperature", "Allow location",
-        "Only your rough location, once every 30 minutes, to get the outdoor temperature."
-    ) { requestPermissions(arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION), 1) }
 
     private fun askListener() = MonoSheet.ask(this, "Music and inbox", "Allow notification access",
         "Android shows what's playing only to apps with this access, and the quiet inbox needs it to move notifications into Mono. Nothing leaves your phone.",

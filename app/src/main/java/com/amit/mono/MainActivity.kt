@@ -12,9 +12,6 @@ import android.content.SharedPreferences
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
-import android.location.Location
-import android.location.LocationListener
-import android.location.LocationManager
 import android.media.MediaMetadata
 import android.media.session.MediaController
 import android.media.session.MediaSessionManager
@@ -46,14 +43,10 @@ import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.TextView
 import android.widget.Toast
-import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
-import kotlin.math.roundToInt
 
 class MainActivity : Activity() {
 
@@ -116,8 +109,6 @@ class MainActivity : Activity() {
         if (Sync.takeNew(this)) renderFavs()
         applySettings()
         updateClock()
-        refreshWeather()
-        handler.postDelayed(weatherLoop, 5 * 60_000L)
         startMusic()
         Mono.applyGray(this)
         Inbox.listen(this, inboxChanged)
@@ -129,7 +120,6 @@ class MainActivity : Activity() {
         super.onPause()
         resumed = false
         try { unregisterReceiver(tick) } catch (_: Exception) {}
-        handler.removeCallbacks(weatherLoop)
         stopMusic()
         Inbox.unlisten(this, inboxChanged)
         Sync.push(this)
@@ -343,9 +333,7 @@ class MainActivity : Activity() {
         val now = Date()
         clock.text = SimpleDateFormat("HH:mm", Locale.getDefault()).format(now)
         analog.time = now.time
-        val d = SimpleDateFormat("EEEE  d MMMM", Locale.ENGLISH).format(now).uppercase(Locale.ENGLISH)
-        val t = tempText()
-        date.text = if (t != null) "$d  ·  $t" else d
+        date.text = SimpleDateFormat("EEEE  d MMMM", Locale.ENGLISH).format(now).uppercase(Locale.ENGLISH)
     }
 
     private fun showDrawer() {
@@ -424,92 +412,6 @@ class MainActivity : Activity() {
             "One notification when your time on a social app is up, 5 minutes before it closes. Nothing else."
         ) { requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 3) }
     }
-
-    // ---------- Temperature ----------
-
-    private var weatherBusy = false
-    private val weatherLoop = object : Runnable {
-        override fun run() {
-            refreshWeather()
-            if (resumed) handler.postDelayed(this, 5 * 60_000L)
-        }
-    }
-
-    private fun tempText(): String? {
-        if (!prefs.getBoolean("temp_on", false) || !Mono.hasLocation(this)) return null
-        val at = prefs.getLong("temp_at", 0)
-        if (at == 0L || System.currentTimeMillis() - at > 60 * 60_000L) return null
-        val c = prefs.getFloat("temp_c", 0f)
-        return when (prefs.getString("temp_unit", "C")) {
-            "F" -> "${(c * 9f / 5f + 32f).roundToInt()}°F"
-            "K" -> "${(c + 273.15f).roundToInt()} K"
-            else -> "${c.roundToInt()}°"
-        }
-    }
-
-    /** Gets the temperature from Open-Meteo at most every 15 minutes (how often it updates). */
-    private fun refreshWeather() {
-        if (!prefs.getBoolean("temp_on", false) || !Mono.hasLocation(this)) return
-        if (System.currentTimeMillis() - prefs.getLong("temp_at", 0) < 15 * 60_000L) return
-        if (weatherBusy) return
-        weatherBusy = true
-        approxLocation { loc ->
-            if (loc == null) { weatherBusy = false; return@approxLocation }
-            Thread {
-                val t = fetchTemp(loc.latitude, loc.longitude)
-                runOnUiThread {
-                    weatherBusy = false
-                    if (t != null) {
-                        prefs.edit().putFloat("temp_c", t).putLong("temp_at", System.currentTimeMillis()).apply()
-                        updateClock()
-                    }
-                }
-            }.start()
-        }
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun approxLocation(cb: (Location?) -> Unit) {
-        val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
-        val providers = mutableListOf(LocationManager.NETWORK_PROVIDER, LocationManager.PASSIVE_PROVIDER, LocationManager.GPS_PROVIDER)
-        if (Build.VERSION.SDK_INT >= 31) providers.add(0, LocationManager.FUSED_PROVIDER)
-        val last = providers.mapNotNull { try { lm.getLastKnownLocation(it) } catch (_: Exception) { null } }
-            .maxByOrNull { it.time }
-        // A stale fix (another city, hours ago) was why the number could be off: only use a fresh one.
-        if (last != null && System.currentTimeMillis() - last.time < 20 * 60_000L) { cb(last); return }
-        val live = providers.filter { it != LocationManager.PASSIVE_PROVIDER }
-            .firstOrNull { try { lm.isProviderEnabled(it) } catch (_: Exception) { false } }
-        if (live == null) { cb(last?.takeIf { System.currentTimeMillis() - it.time < 3 * 3600_000L }); return }
-        var done = false
-        val usable = last?.takeIf { System.currentTimeMillis() - it.time < 3 * 3600_000L }
-        val finish = { l: Location? -> if (!done) { done = true; cb(l ?: usable) } }
-        try {
-            if (Build.VERSION.SDK_INT >= 30) {
-                lm.getCurrentLocation(live, null, mainExecutor) { l -> finish(l) }
-            } else {
-                @Suppress("DEPRECATION")
-                lm.requestSingleUpdate(live, object : LocationListener {
-                    override fun onLocationChanged(l: Location) { finish(l) }
-                    @Deprecated("Deprecated in Java")
-                    override fun onStatusChanged(p: String?, s: Int, e: Bundle?) {}
-                    override fun onProviderEnabled(p: String) {}
-                    override fun onProviderDisabled(p: String) { finish(null) }
-                }, Looper.getMainLooper())
-            }
-            handler.postDelayed({ finish(null) }, 20_000L)
-        } catch (_: Exception) { finish(null) }
-    }
-
-    private fun fetchTemp(lat: Double, lon: Double): Float? = try {
-        val url = URL(String.format(Locale.US,
-            "https://api.open-meteo.com/v1/forecast?latitude=%.3f&longitude=%.3f&current=temperature_2m&timezone=auto", lat, lon))
-        val c = url.openConnection() as HttpURLConnection
-        c.connectTimeout = 10_000
-        c.readTimeout = 10_000
-        val body = c.inputStream.bufferedReader().use { it.readText() }
-        c.disconnect()
-        JSONObject(body).getJSONObject("current").getDouble("temperature_2m").toFloat()
-    } catch (_: Exception) { null }
 
     // ---------- Music ----------
 

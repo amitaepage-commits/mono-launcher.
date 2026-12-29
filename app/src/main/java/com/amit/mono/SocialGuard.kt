@@ -66,8 +66,8 @@ class SocialGuard(private val svc: AccessibilityService) {
     private var promptPkg: String? = null
     private var timeUp: View? = null
     private var card: View? = null
-    private var lastEvict = 0L
     private var lastNeverMind = 0L
+    private var sendTries = 0
     private val activities = HashMap<String, Boolean>()
     private val tickR = Runnable { tick() }
     private val hideCard = Runnable { removeCard(true) }
@@ -245,6 +245,8 @@ class SocialGuard(private val svc: AccessibilityService) {
             active = null
             return
         }
+        // The floating window is looked up again here: an event about it can be missed.
+        pip = findPip()
         updateActive()
         val today = Mono.startOfDay(now)
         var next = Long.MAX_VALUE
@@ -281,6 +283,12 @@ class SocialGuard(private val svc: AccessibilityService) {
                 next = minOf(next, now + grace)
             } else next = minOf(next, now + rem)
         }
+        // An app that may not be open (cooldown, focus hours) is sent away again every 2 seconds
+        // for as long as it is still on screen or in a floating window.
+        // Gives up the 2-second rechecks after about a minute, so a wrong guess can't loop forever.
+        if (stillThere()) {
+            if (++sendTries <= 30) next = minOf(next, now + 2_000L)
+        } else sendTries = 0
         // Focus hours can start while a social app is open, and the screen color follows them.
         val a = active
         if (a != null) {
@@ -293,6 +301,21 @@ class SocialGuard(private val svc: AccessibilityService) {
         }
         if (Mono.focusOn(svc) || p.getBoolean("gray_by_mono", false)) next = minOf(next, now + 30_000L)
         if (next != Long.MAX_VALUE) h.postDelayed(tickR, (next - now).coerceIn(500L, 30_000L))
+    }
+
+    /** Sends away a social app that shouldn't be open now. True while one is still there. */
+    private fun stillThere(): Boolean {
+        val onSentence = fg == svc.packageName && fgClass == ExtendActivity::class.java.name
+        var found = false
+        for (s in listOfNotNull(fg?.takeIf { Mono.isSocial(it) }, pip).distinct()) {
+            val noSession = s == pip && s != fg && !hasSession(s) && promptPkg == null && !onSentence &&
+                SystemClock.elapsedRealtime() - lastNeverMind >= 5000
+            if (blocked(s) != null || noSession) {
+                evict(s)
+                found = true
+            }
+        }
+        return found
     }
 
     private fun finish(pkg: String, at: Long) {
@@ -316,8 +339,8 @@ class SocialGuard(private val svc: AccessibilityService) {
      * A floating window is brought back to full screen, where the usual rules send it home.
      */
     private fun evict(pkg: String) {
-        if (SystemClock.elapsedRealtime() - lastEvict < 600) return
-        lastEvict = SystemClock.elapsedRealtime()
+        // No ignore window: a floating window can open right after the app is sent home, and
+        // it has to be caught too. tick() repeats this every 2 seconds while the app is still there.
         pauseMedia(pkg)
         if (fg == pkg) {
             h.postDelayed({ goHome() }, 250)
@@ -544,7 +567,7 @@ class SocialGuard(private val svc: AccessibilityService) {
         lastNeverMind = SystemClock.elapsedRealtime()
         val pkg = promptPkg
         dismissPrompt(true)
-        if (pkg != null) { lastEvict = 0; evict(pkg) } else goHome()
+        if (pkg != null) evict(pkg) else goHome()
     }
 
     private fun dismissPrompt(animate: Boolean) {
@@ -583,7 +606,6 @@ class SocialGuard(private val svc: AccessibilityService) {
             setOnClickListener {
                 dismissTimeUp()
                 finish(pkg, now)
-                lastEvict = 0
                 evict(pkg)
             }
         }, matchLp(26))

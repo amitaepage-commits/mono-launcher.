@@ -14,14 +14,14 @@ import com.google.firebase.firestore.FirebaseFirestore
  */
 object Sync {
     private val BOOLS = listOf(
-        "clock_analog", "temp_on", "music_on", "swipe_camera", "social_on", "roast_on",
+        "clock_analog", "music_on", "swipe_camera", "social_on", "roast_on",
         "gray_on", "focus_on", "inbox_on", "fw1_on", "fw2_on"
     )
     private val INTS = listOf(
         "cooldown_min", "goal_min",
         "fw1_from", "fw1_to", "fw1_days", "fw2_from", "fw2_to", "fw2_days"
     )
-    private val STRINGS = listOf("quote", "temp_unit", "favs")
+    private val STRINGS = listOf("quote", "favs")
 
     private fun doc(uid: String) = FirebaseFirestore.getInstance().collection("users").document(uid)
 

@@ -1,7 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Mono logo "m.": a lowercase m whose last stroke stops early and ends in a dot.
+     Drawn in the 108x108 adaptive icon space, scaled to sit inside the 66dp safe zone. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp" android:height="108dp"
     android:viewportWidth="108" android:viewportHeight="108">
-    <path android:pathData="M36,54 a18,18 0 1,0 36,0 a18,18 0 1,0 -36,0"
-        android:strokeColor="#FFFFFF" android:strokeWidth="3"
-        android:fillColor="#00000000" />
+    <group
+        android:pivotX="54" android:pivotY="54"
+        android:scaleX="0.667" android:scaleY="0.667"
+        android:translateX="-0.2" android:translateY="-3.1">
+        <path
+            android:pathData="M34,75 V52 a10,10 0 0,1 20,0 V75 M54,52 a10,10 0 0,1 20,0 V60"
+            android:strokeColor="#FFFFFF" android:strokeWidth="7.5"
+            android:strokeLineCap="round" android:strokeLineJoin="round"
+            android:fillColor="#00000000" />
+        <path
+            android:pathData="M69.6,74.5 a4.4,4.4 0 1,0 8.8,0 a4.4,4.4 0 1,0 -8.8,0 Z"
+            android:fillColor="#FFFFFF" />
+    </group>
 </vector>
