@@ -49,8 +49,8 @@ class ExtendActivity : Activity() {
         val prefs = Mono.prefs(this)
         // Keep the same sentence if the screen is rebuilt (rotation, coming back to it).
         val saved = savedInstanceState?.getInt("line", -1) ?: -1
-        val list = if (prefs.getBoolean("roast_on", false)) Mono.ROASTS else Mono.SENTENCES
-        val idx = if (saved in list.indices) saved else list.indices.random()
+        val list = Mono.lines(this)
+        val idx = if (saved in list.indices) saved else Mono.pickLineIndex(this, list)
         line = list[idx]
         intent.putExtra("line_idx", idx)
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)

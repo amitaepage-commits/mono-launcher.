@@ -220,8 +220,23 @@ object Mono {
         Line("Fuck me and my granny")
     )
 
-    fun pickLine(c: Context): Line =
-        (if (prefs(c).getBoolean("roast_on", false)) ROASTS else SENTENCES).random()
+    /** The list to type from now: the roasts when Roast mode is on. */
+    fun lines(c: Context): List<Line> = if (prefs(c).getBoolean("roast_on", false)) ROASTS else SENTENCES
+
+    private val rng = java.security.SecureRandom()
+
+    /**
+     * A random sentence index, never the same as the last one shown. Kotlin's default random can
+     * start from the same seed each time Android restarts Mono, which picked the same sentence every time.
+     */
+    fun pickLineIndex(c: Context, list: List<Line>): Int {
+        val key = if (list === ROASTS) "last_roast" else "last_line"
+        val last = prefs(c).getInt(key, -1)
+        var i = rng.nextInt(list.size)
+        if (list.size > 1 && i == last) i = (i + 1 + rng.nextInt(list.size - 1)) % list.size
+        prefs(c).edit().putInt(key, i).apply()
+        return i
+    }
 
     /** Same words, ignoring case, curly quotes, extra spaces and a final full stop. */
     fun sameWords(a: String, b: String): Boolean {
