@@ -16,8 +16,8 @@ android {
         applicationId = "com.amit.mono"
         minSdk = 26
         targetSdk = 34
-        versionCode = 5
-        versionName = "1.4"
+        versionCode = 6
+        versionName = "1.5"
     }
     // A fixed key (kept by the CI build, never in this repo) so new versions install over old ones.
     val ks = System.getenv("MONO_KEYSTORE")

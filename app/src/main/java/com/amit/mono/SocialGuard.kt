@@ -184,6 +184,11 @@ class SocialGuard(private val svc: AccessibilityService) {
         if (!on()) return
         val b = blocked(pkg)
         if (b != null) { evict(pkg); showCard(b.first, b.second); return }
+        // On the sentence screen before opening: just keep it quiet, don't bring it back.
+        if (!hasSession(pkg) && fg == svc.packageName && fgClass == ExtendActivity::class.java.name) {
+            pauseMedia(pkg)
+            return
+        }
         // No session (for example "never mind" while a video played): bring it back to ask.
         // Right after "never mind" it only gets paused, so it can't bounce back and forth.
         if (!hasSession(pkg)) {
@@ -299,6 +304,7 @@ class SocialGuard(private val svc: AccessibilityService) {
     private fun startSession(pkg: String, minutes: Int) {
         prefs.edit().putLong("left_$pkg", minutes * 60_000L).putLong("sday_$pkg", Mono.startOfDay(now))
             .remove("close_$pkg").remove("closed_$pkg").apply()
+        Mono.countOpen(svc)
         active = null
         tick()
     }
@@ -409,6 +415,9 @@ class SocialGuard(private val svc: AccessibilityService) {
     private fun showPrompt(pkg: String) {
         dismissPrompt(false)
         promptPkg = pkg
+        // From the third social open of the day, a sentence is typed before the app opens.
+        val opens = Mono.opensToday(svc)
+        val gate = opens >= Mono.FREE_OPENS
         val root = backRoot { neverMind() }
         val dimView = View(svc).apply {
             setBackgroundColor(Color.BLACK)
@@ -431,7 +440,9 @@ class SocialGuard(private val svc: AccessibilityService) {
             gravity = Gravity.CENTER_HORIZONTAL
             setPadding(ui.dp(40), 0, ui.dp(40), ui.dp(34) + navBarHeight())
         }
-        why.addView(ui.tv("A short pause before ${name(pkg)}, so opening it is a choice and not a reflex.", 13f, ui.dim, ui.light).apply {
+        val whyText = if (gate) "Social open number ${opens + 1} today. After the pause, type a sentence to open ${name(pkg)}."
+            else "A short pause before ${name(pkg)}, so opening it is a choice and not a reflex."
+        why.addView(ui.tv(whyText, 13f, ui.dim, ui.light).apply {
             gravity = Gravity.CENTER
             setLineSpacing(0f, 1.25f)
         })
@@ -495,6 +506,7 @@ class SocialGuard(private val svc: AccessibilityService) {
                 why.animate().alpha(1f).setStartDelay(200).setDuration(300).start()
                 breath.run(5000) {
                     if (prompt !== root) return@run
+                    if (gate) { openWithSentence(pkg, opens + 1); return@run }
                     pause.animate().alpha(0f).scaleX(0.9f).scaleY(0.9f).setDuration(220).start()
                     why.animate().alpha(0f).setStartDelay(0).setDuration(180).start()
                     dimView.animate().alpha(0.6f).setDuration(300).start()
@@ -513,6 +525,19 @@ class SocialGuard(private val svc: AccessibilityService) {
                 return true
             }
         })
+    }
+
+    /** Hands over to the typing screen; the app opens from there once the sentence is typed. */
+    private fun openWithSentence(pkg: String, n: Int) {
+        pauseMedia(pkg)
+        dismissPrompt(true)
+        try {
+            svc.startActivity(Intent(svc, ExtendActivity::class.java)
+                .putExtra("pkg", pkg)
+                .putExtra("open", true)
+                .putExtra("n", n)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
+        } catch (_: Exception) { goHome() }
     }
 
     private fun neverMind() {

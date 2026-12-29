@@ -25,6 +25,7 @@ import android.widget.TextView
 
 /**
  * More time on a social app costs a sentence, typed out by hand.
+ * From the third social open of the day, opening one costs a sentence too ("open" mode).
  * The sentence is picked at random each time (from the roasts when Roast mode is on).
  */
 class ExtendActivity : Activity() {
@@ -33,6 +34,7 @@ class ExtendActivity : Activity() {
     private lateinit var pkg: String
     private lateinit var line: Mono.Line
     private var minutes = 10
+    private var open = false
     private lateinit var go: TextView
     private lateinit var input: EditText
 
@@ -43,6 +45,7 @@ class ExtendActivity : Activity() {
         super.onCreate(savedInstanceState)
         ui = Ui(this)
         pkg = intent.getStringExtra("pkg") ?: run { finish(); return }
+        open = intent.getBooleanExtra("open", false)
         val prefs = Mono.prefs(this)
         // Keep the same sentence if the screen is rebuilt (rotation, coming back to it).
         val saved = savedInstanceState?.getInt("line", -1) ?: -1
@@ -67,7 +70,11 @@ class ExtendActivity : Activity() {
 
         val name = Mono.SOCIAL[pkg] ?: pkg
         col.addView(ui.header(name.uppercase()))
-        col.addView(ui.tv("Type this to stay longer", 28f, ui.white), lp(6))
+        col.addView(ui.tv(if (open) "Type this to open it" else "Type this to stay longer", 28f, ui.white), lp(6))
+        if (open) {
+            val n = intent.getIntExtra("n", Mono.opensToday(this) + 1)
+            col.addView(ui.tv("Social open number $n today. The first ${Mono.FREE_OPENS} each day are free.", 13f, ui.dim, ui.light), lp(6))
+        }
 
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -105,17 +112,17 @@ class ExtendActivity : Activity() {
         }
         col.addView(input, lp(14))
 
-        col.addView(ui.header("HOW MUCH MORE"), lp(28))
-        val opts = listOf(5, 10, 20)
+        col.addView(ui.header(if (open) "HOW LONG" else "HOW MUCH MORE"), lp(28))
+        val opts = if (open) listOf(10, 20, 40) else listOf(5, 10, 20)
         rebuildChips(col, opts)
 
-        go = ui.tv("Stay $minutes more minutes", 16f, Color.BLACK).apply {
+        go = ui.tv(goText(), 16f, Color.BLACK).apply {
             gravity = Gravity.CENTER
             setPadding(0, ui.dp(15), 0, ui.dp(15))
             setOnClickListener { extend() }
         }
         col.addView(go, lp(30))
-        col.addView(ui.tv("Close $name", 15f, ui.gray, ui.semi).apply {
+        col.addView(ui.tv(if (open) "never mind" else "Close $name", 15f, ui.gray, ui.semi).apply {
             gravity = Gravity.CENTER
             setPadding(0, ui.dp(16), 0, ui.dp(4))
             setOnClickListener { closeApp() }
@@ -158,10 +165,22 @@ class ExtendActivity : Activity() {
     private fun style() {
         if (!::go.isInitialized) return
         val ok = matches()
-        go.text = "Stay $minutes more minutes"
+        go.text = goText()
         go.setTextColor(if (ok) Color.BLACK else ui.dark)
         go.background = if (ok) ui.pillBg(true, 26) else GradientDrawable().apply {
             cornerRadius = ui.dpf(26f); setStroke(ui.dp(1), Color.rgb(42, 42, 42))
+        }
+    }
+
+    private fun goText() = if (open) "Open for $minutes minutes" else "Stay $minutes more minutes"
+
+    @Suppress("OVERRIDE_DEPRECATION", "DEPRECATION")
+    override fun onBackPressed() {
+        // Backing out of the sentence before opening means not opening.
+        if (open) {
+            closeApp()
+        } else {
+            super.onBackPressed()
         }
     }
 
@@ -179,6 +198,7 @@ class ExtendActivity : Activity() {
             .putLong("sday_$pkg", Mono.startOfDay(System.currentTimeMillis()))
             .remove("close_$pkg").remove("closed_$pkg")
             .apply()
+        if (open) Mono.countOpen(this)
         (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).cancel(2000 + (pkg.hashCode() and 0xfff))
         hideKeyboard()
         packageManager.getLaunchIntentForPackage(pkg)?.let {

@@ -88,16 +88,95 @@ object Mono {
         return if (h > 0) "${h}h ${m % 60}m" else "${m}m"
     }
 
-    /** Grade from weighted screen time divided by the daily goal. Under the goal is an A. */
+    /**
+     * Grade from weighted screen time divided by the daily goal. Up to 80% of the goal is an A+,
+     * up to the goal an A, then every 10% over the goal drops one grade. F only at twice the goal.
+     */
     fun grade(ratio: Double): String = when {
-        ratio <= 0.6 -> "A+"
+        ratio <= 0.8 -> "A+"
         ratio <= 1.0 -> "A"
-        ratio <= 1.2 -> "B+"
-        ratio <= 1.4 -> "B"
-        ratio <= 1.6 -> "C+"
-        ratio <= 1.8 -> "C"
-        ratio <= 2.2 -> "D"
+        ratio <= 1.1 -> "B+"
+        ratio <= 1.2 -> "B"
+        ratio <= 1.3 -> "C+"
+        ratio <= 1.4 -> "C"
+        ratio < 2.0 -> "D"
         else -> "F"
+    }
+
+    // ---------- Weighting apps in Stats ----------
+
+    const val W_HEAVY = 2.0
+    const val W_USEFUL = 0.1
+
+    /** Messaging, maps, study, work and banking apps that are known by package name. */
+    private val USEFUL = setOf(
+        // Messaging
+        "com.whatsapp", "com.whatsapp.w4b", "org.telegram.messenger", "org.telegram.messenger.web",
+        "org.thoughtcrime.securesms", "com.google.android.apps.messaging", "com.samsung.android.messaging",
+        "com.facebook.orca", "com.android.mms", "com.google.android.gm", "com.microsoft.office.outlook",
+        "com.samsung.android.email.provider",
+        // Maps and transport
+        "com.google.android.apps.maps", "com.waze", "com.tranzmate", "com.moovit", "com.gett.android",
+        // Study and work
+        "com.google.android.apps.classroom", "com.google.android.apps.docs", "com.google.android.apps.docs.editors.docs",
+        "com.google.android.apps.docs.editors.sheets", "com.google.android.apps.docs.editors.slides",
+        "com.google.android.keep", "com.google.android.calendar", "com.samsung.android.calendar",
+        "com.google.android.apps.tachyon", "com.google.android.apps.meetings", "com.microsoft.teams",
+        "com.microsoft.office.word", "com.microsoft.office.excel", "com.microsoft.office.powerpoint",
+        "com.microsoft.office.onenote", "com.microsoft.office.officehubrow", "com.microsoft.todos",
+        "notion.id", "com.Slack", "us.zoom.videomeetings", "com.duolingo", "com.quizlet.quizletandroid",
+        "com.google.android.apps.translate", "com.google.ar.lens", "com.wolfram.android.alpha",
+        "com.photomath", "com.microblink.photomath", "com.openai.chatgpt", "com.anthropic.claude",
+        "com.google.android.apps.bard", "com.samsung.android.app.notes",
+        // Banking and payments
+        "com.bnhp.payments.paymentsapp", "com.payboxapp", "com.ideomobile.hapoalim",
+        "com.leumi.leumiwallet", "com.ideomobile.leumi", "com.ideomobile.discount", "com.ideomobile.mizrahi",
+        "com.fibi.android", "com.ideomobile.fibi", "com.mercantile.mobile", "com.onezero.bank",
+        "com.google.android.apps.walletnfcrel", "com.paypal.android.p2pmobile"
+    )
+
+    /** Parts of a package name that point to a useful app. */
+    private val USEFUL_WORDS = listOf(
+        "bank", "banking", "classroom", "school", "mashov", "webtop", "university", "moodle",
+        "messag", "calendar", "maps", "navigation"
+    )
+
+    /**
+     * How much an app's time counts toward the grade: social apps and games twice,
+     * useful apps (study, work, maps, banking, messaging) barely, everything else once.
+     */
+    fun weight(c: Context, pkg: String): Double = when {
+        isSocial(pkg) -> W_HEAVY
+        isGame(c, pkg) -> W_HEAVY
+        isUseful(c, pkg) -> W_USEFUL
+        else -> 1.0
+    }
+
+    fun isUseful(c: Context, pkg: String): Boolean {
+        if (pkg in USEFUL) return true
+        val low = pkg.lowercase(Locale.ROOT)
+        if (USEFUL_WORDS.any { low.contains(it) }) return true
+        if (Build.VERSION.SDK_INT < 26) return false
+        return try {
+            val cat = c.packageManager.getApplicationInfo(pkg, 0).category
+            cat == ApplicationInfo.CATEGORY_PRODUCTIVITY || cat == ApplicationInfo.CATEGORY_MAPS
+        } catch (_: Exception) { false }
+    }
+
+    // ---------- Opening social apps ----------
+
+    /** Social opens a day that need nothing typed. From the next one, a sentence is typed first. */
+    const val FREE_OPENS = 2
+
+    /** Social apps opened today (sessions started), all social apps together. */
+    fun opensToday(c: Context): Int {
+        val p = prefs(c)
+        return if (p.getLong("opens_day", 0) == startOfDay(System.currentTimeMillis())) p.getInt("opens_n", 0) else 0
+    }
+
+    fun countOpen(c: Context) {
+        val n = opensToday(c) + 1
+        prefs(c).edit().putLong("opens_day", startOfDay(System.currentTimeMillis())).putInt("opens_n", n).apply()
     }
 
     // ---------- Extending time ----------

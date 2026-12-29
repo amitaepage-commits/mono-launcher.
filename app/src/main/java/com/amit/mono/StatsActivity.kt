@@ -37,8 +37,9 @@ class StatsActivity : Activity() {
         val apps = HashMap<String, Long>()
         var total = 0L
         var social = 0L
-        /** Screen time with social apps counted twice. */
-        val weighted get() = total + social
+        /** Screen time weighted by app type (see [Mono.weight]), in ms. */
+        var weightedMs = 0.0
+        val weighted: Long get() = weightedMs.toLong()
     }
 
     private lateinit var ui: Ui
@@ -161,7 +162,7 @@ class StatsActivity : Activity() {
         }
         chart = c
         col.addView(c, LinearLayout.LayoutParams(match, ui.dp(230)).apply { topMargin = ui.dp(28) })
-        col.addView(ui.tv("Bars count social apps twice. Dashed line is your goal. Tap a day.", 11f, ui.dark, ui.light), lp(top = 8))
+        col.addView(ui.tv("Social apps and games count twice, useful apps barely count. Dashed line is your goal. Tap a day.", 11f, ui.dark, ui.light), lp(top = 8))
 
         val dt = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         detail = dt
@@ -212,12 +213,17 @@ class StatsActivity : Activity() {
                 gravity = Gravity.CENTER_VERTICAL
             }
             line1.addView(ui.tv(label(pkg), 17f, ui.white, ui.semi), LinearLayout.LayoutParams(0, wrap, 1f))
-            if (Mono.isSocial(pkg)) line1.addView(ui.tv("×2", 11f, ui.dim).apply { setPadding(0, 0, ui.dp(10), 0) })
+            val w = Mono.weight(this, pkg)
+            if (w != 1.0) line1.addView(ui.tv(if (w > 1.0) "×2" else "barely counts", 11f, ui.dim).apply { setPadding(0, 0, ui.dp(10), 0) })
             line1.addView(ui.tv(Mono.dur(t), 14f, ui.gray, ui.semi))
             row.addView(line1)
             val bar = ThinLine(this).apply {
                 fraction = t / maxT
-                fill = if (Mono.isSocial(pkg)) Color.rgb(140, 140, 140) else Color.WHITE
+                fill = when {
+                    w > 1.0 -> Color.rgb(140, 140, 140)
+                    w < 1.0 -> Color.rgb(70, 70, 70)
+                    else -> Color.WHITE
+                }
             }
             row.addView(bar, LinearLayout.LayoutParams(match, ui.dp(2)).apply { topMargin = ui.dp(6) })
             dt.addView(row, lp(top = 16))
@@ -245,7 +251,7 @@ class StatsActivity : Activity() {
         /** Foreground time per app per day for the current week, from Android's usage events. */
         fun load(ctx: Context): List<Day> = loadRange(ctx, weekStart(System.currentTimeMillis()), 7)
 
-        /** Today so far: real time and time with social apps counted twice. */
+        /** Today so far: real time and time weighted by app type. */
         fun today(ctx: Context): Day = loadRange(ctx, Mono.startOfDay(System.currentTimeMillis()), 1)[0]
 
         /**
@@ -294,6 +300,8 @@ class StatsActivity : Activity() {
                 for (m in imm.inputMethodList) skip += m.packageName
             } catch (_: Exception) {}
 
+            val weights = HashMap<String, Double>()
+
             fun add(pkg: String, from: Long, to: Long) {
                 if (pkg in skip || to <= from) return
                 for (i in 0 until n) {
@@ -304,6 +312,7 @@ class StatsActivity : Activity() {
                     val t = b - a
                     d.total += t
                     if (Mono.isSocial(pkg)) d.social += t
+                    d.weightedMs += t * weights.getOrPut(pkg) { Mono.weight(ctx, pkg) }
                     d.apps[pkg] = (d.apps[pkg] ?: 0L) + t
                 }
             }
