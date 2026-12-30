@@ -329,6 +329,7 @@ class SocialGuard(private val svc: AccessibilityService) {
 
     /** Ends the shared session; the cooldown, for all social apps, counts from [at]. */
     private fun finish(at: Long) {
+        History.bump(svc, History.COOLDOWN)
         prefs.edit().remove(LEFT).remove(SDAY).remove(CLOSE).putLong(CLOSED, at).apply()
         nm.cancel(NID)
         dismissTimeUp()
@@ -458,6 +459,7 @@ class SocialGuard(private val svc: AccessibilityService) {
         // From the second social session of the day, a sentence is typed before the app opens.
         val opens = Mono.opensToday(svc)
         val gate = opens >= Mono.FREE_OPENS
+        History.bump(svc, History.PAUSE)
         val root = backRoot { neverMind() }
         val dimView = View(svc).apply {
             setBackgroundColor(Color.BLACK)
@@ -583,6 +585,7 @@ class SocialGuard(private val svc: AccessibilityService) {
 
     private fun neverMind() {
         lastNeverMind = SystemClock.elapsedRealtime()
+        History.bump(svc, History.NEVER_MIND)
         val pkg = promptPkg
         dismissPrompt(true)
         if (pkg != null) evict(pkg) else goHome()

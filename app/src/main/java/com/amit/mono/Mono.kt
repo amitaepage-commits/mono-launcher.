@@ -67,7 +67,7 @@ object Mono {
         return if (m == -1) -1 else m.coerceAtLeast(5)
     }
 
-    fun goalMin(c: Context): Int = prefs(c).getInt("goal_min", 120).coerceAtLeast(15)
+    fun goalMin(c: Context): Int = prefs(c).getInt("goal_min", 180).coerceAtLeast(15)
 
     /** When an app that closed at [closedAt] can be opened again. Reads the setting live. */
     fun cooldownEnd(c: Context, closedAt: Long): Long {
@@ -110,10 +110,30 @@ object Mono {
         else -> "F"
     }
 
+    /** Grade colors, from A+ (deep green) to F (red). Shared by Stats' map, bars and cards. */
+    fun gradeColor(g: String): Int = when (g) {
+        "A+" -> android.graphics.Color.rgb(47, 138, 79)
+        "A" -> android.graphics.Color.rgb(70, 190, 110)
+        "B+" -> android.graphics.Color.rgb(122, 154, 58)
+        "B" -> android.graphics.Color.rgb(154, 138, 48)
+        "C+" -> android.graphics.Color.rgb(176, 122, 42)
+        "C" -> android.graphics.Color.rgb(184, 96, 42)
+        "D" -> android.graphics.Color.rgb(192, 74, 58)
+        else -> android.graphics.Color.rgb(235, 80, 80)
+    }
+
+    /**
+     * Premium unlocks month, year, the week comparison, hours and "Mono stopped you".
+     * There is no purchase yet, so everyone has it for now; the free view is ready for when there is.
+     */
+    fun premium(c: Context): Boolean = prefs(c).getBoolean("premium", true)
+
+    const val GRADES_URL = "https://monolauncher.com/grades.html"
+
     // ---------- Weighting apps in Stats ----------
 
     const val W_HEAVY = 2.0
-    const val W_USEFUL = 0.1
+    const val W_USEFUL = 0.5
 
     /** Messaging, maps, study, work and banking apps that are known by package name. */
     private val USEFUL = setOf(
@@ -150,7 +170,7 @@ object Mono {
 
     /**
      * How much an app's time counts toward the grade: social apps and games twice,
-     * useful apps (study, work, maps, banking, messaging) barely, everything else once.
+     * useful apps (study, work, maps, banking, messaging) half, everything else once.
      */
     fun weight(c: Context, pkg: String): Double = when {
         isSocial(pkg) -> W_HEAVY

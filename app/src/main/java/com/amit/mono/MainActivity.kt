@@ -111,9 +111,8 @@ class MainActivity : Activity() {
         updateClock()
         startMusic()
         Mono.applyGray(this)
-        Inbox.listen(this, inboxChanged)
-        renderInbox()
-        if (!askInboxOnce()) askNotificationsOnce()
+        Inbox.purge(this)
+        askNotificationsOnce()
     }
 
     override fun onPause() {
@@ -121,7 +120,6 @@ class MainActivity : Activity() {
         resumed = false
         try { unregisterReceiver(tick) } catch (_: Exception) {}
         stopMusic()
-        Inbox.unlisten(this, inboxChanged)
         Sync.push(this)
     }
 
@@ -294,7 +292,6 @@ class MainActivity : Activity() {
                 }
                 if (abs(dy) < dp(80) || abs(vy) < 600) return false
                 if (dy < 0) showDrawer()
-                else if (Inbox.on(this@MainActivity) && Mono.hasListener(this@MainActivity)) openInbox()
                 else expandNotifications()
                 return true
             }
@@ -318,6 +315,7 @@ class MainActivity : Activity() {
         if (!force && SystemClock.elapsedRealtime() - todayAt < 5 * 60_000L) return
         todayAt = SystemClock.elapsedRealtime()
         Thread {
+            try { History.sync(this) } catch (_: Exception) {}
             val d = StatsActivity.today(this)
             runOnUiThread {
                 val over = d.weighted > Mono.goalMin(this) * 60_000L

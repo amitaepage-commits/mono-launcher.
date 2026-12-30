@@ -209,7 +209,10 @@ class ExtendActivity : Activity() {
 
     private fun closeApp() {
         val p = Mono.prefs(this)
+        // Backing out of the sentence before opening counts as a "never mind".
+        if (open) History.bump(this, History.NEVER_MIND)
         if (p.getLong(Mono.CLOSE, 0) > 0) {
+            History.bump(this, History.COOLDOWN)
             p.edit().remove(Mono.LEFT).remove(Mono.SDAY).remove(Mono.CLOSE)
                 .putLong(Mono.CLOSED, System.currentTimeMillis()).apply()
         }

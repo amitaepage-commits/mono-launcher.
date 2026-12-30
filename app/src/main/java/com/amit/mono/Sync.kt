@@ -15,7 +15,7 @@ import com.google.firebase.firestore.FirebaseFirestore
 object Sync {
     private val BOOLS = listOf(
         "clock_analog", "music_on", "swipe_camera", "social_on", "roast_on",
-        "gray_on", "focus_on", "inbox_on", "fw1_on", "fw2_on"
+        "gray_on", "focus_on", "fw1_on", "fw2_on"
     )
     private val INTS = listOf(
         "cooldown_min", "goal_min",

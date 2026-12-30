@@ -129,7 +129,8 @@ class SettingsActivity : Activity() {
         category(R.drawable.ic_shield, "Permissions",
             if (missing == 0) "All allowed" else if (missing == 1) "1 needs you" else "$missing need you",
             missing > 0) { go(Screen.PERMS, true) }
-        col.addView(ui.tv("MONO 1.3", 10f, ui.dark).apply { letterSpacing = 0.25f }, lp(top = 44))
+        val ver = try { packageManager.getPackageInfo(packageName, 0).versionName } catch (_: Exception) { null } ?: ""
+        col.addView(ui.tv("MONO $ver".trim(), 10f, ui.dark).apply { letterSpacing = 0.25f }, lp(top = 44))
     }
 
     private fun homeSummary(): String {
@@ -149,7 +150,6 @@ class SettingsActivity : Activity() {
         )
         if (Mono.focusOn(this)) parts += "Schedule"
         if (prefs.getBoolean("gray_on", false)) parts += "Black and white"
-        if (Inbox.on(this)) parts += "Quiet inbox"
         return parts.joinToString("  ·  ")
     }
 
@@ -247,7 +247,7 @@ class SettingsActivity : Activity() {
         needs(prefs.getBoolean("gray_on", false) && !Mono.canGray(this), "Needs a one-time setup. Tap to see how.") { graySetup() }
         col.addView(ui.tv("Color is a big part of what makes apps hard to put down.", 12f, ui.dim, ui.light), lp(top = 4))
 
-        group("FOCUS SCHEDULE  ·  PREMIUM")
+        group("FOCUS SCHEDULE")
         col.addView(toggleRow("Lock social apps on a schedule", "focus_on", false) { on ->
             if (on && !Mono.accessibilityOn(this)) askAccessibility()
             Mono.applyGray(this)
@@ -258,19 +258,6 @@ class SettingsActivity : Activity() {
             setLineSpacing(0f, 1.25f)
         }, lp(top = 4))
         if (Mono.focusOn(this)) for (w in Mono.windows(this)) windowRow(w)
-
-        group("NOTIFICATIONS")
-        col.addView(toggleRow("Quiet inbox", "inbox_on", false) { on ->
-            if (on && !Mono.hasListener(this)) askListener()
-        }, lp(top = 8))
-        needs(Inbox.on(this) && !Mono.hasListener(this), "Needs notification access. Tap to allow.") { askListener() }
-        col.addView(ui.tv("Messages, games, email and Google notifications leave the shade and wait in Mono. Swipe down on home to see them. Calls, alarms and sign-in codes still come through.", 12f, ui.dim, ui.light).apply {
-            setLineSpacing(0f, 1.25f)
-        }, lp(top = 4))
-        if (Inbox.on(this)) col.addView(ui.tv("Silence their sounds", 15f, ui.white, ui.semi).apply {
-            setPadding(0, ui.dp(12), 0, ui.dp(4))
-            setOnClickListener { silenceList() }
-        }, lp(top = 4))
     }
 
     // ---------- Focus schedule ----------
@@ -405,10 +392,8 @@ class SettingsActivity : Activity() {
     private fun permList() = listOfNotNull(
         Perm("Mono volume", "Volume panel and app limits", Mono.accessibilityOn(this)) { askAccessibility() },
         Perm("Usage access", "For Stats", Mono.hasUsage(this)) { askUsage() },
-        Perm("Notification access", "For the music panel and the quiet inbox", Mono.hasListener(this)) { askListener() },
+        Perm("Notification access", "For the music panel", Mono.hasListener(this)) { askListener() },
         if (Build.VERSION.SDK_INT >= 33) Perm("Notifications", "For \"time's up\"", Mono.hasPostNotif(this)) { askPostNotif() } else null,
-        if (prefs.getBoolean("gray_on", false) || Mono.focusOn(this))
-            Perm("Black and white", "Screen colors, set up once from a computer", Mono.canGray(this)) { graySetup() } else null
     )
 
     private fun perms() {
@@ -524,8 +509,8 @@ class SettingsActivity : Activity() {
         }
     }
 
-    private fun askListener() = MonoSheet.ask(this, "Music and inbox", "Allow notification access",
-        "Android shows what's playing only to apps with this access, and the quiet inbox needs it to move notifications into Mono. Nothing leaves your phone.",
+    private fun askListener() = MonoSheet.ask(this, "Music", "Allow notification access",
+        "Android shows what's playing only to apps with this access. Nothing leaves your phone.",
         "On the next screen turn on Mono. If it says restricted: App info › ⋮ › Allow restricted settings."
     ) {
         val comp = ComponentName(this, MediaListener::class.java).flattenToString()

@@ -42,7 +42,17 @@ object Inbox {
     private const val MAX = 150
     private const val KEEP_MS = 7 * 24 * 3600_000L
 
-    fun on(c: Context) = Mono.prefs(c).getBoolean("inbox_on", false)
+    /** The quiet inbox was removed in 1.62: notifications flashed on screen before Mono could take them. */
+    fun on(@Suppress("UNUSED_PARAMETER") c: Context) = false
+
+    /** Clears what 1.61 and earlier collected, once. */
+    fun purge(c: Context) {
+        val p = Mono.prefs(c)
+        if (p.getBoolean("inbox_purged", false)) return
+        store(c).edit().clear().apply()
+        taps.clear()
+        p.edit().putBoolean("inbox_purged", true).putBoolean("inbox_on", false).apply()
+    }
 
     private fun store(c: Context) = c.getSharedPreferences("inbox", Context.MODE_PRIVATE)
 

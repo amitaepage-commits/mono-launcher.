@@ -109,12 +109,11 @@ class VolumeService : AccessibilityService() {
 
     /** The whole screen as it is now (turned sideways in a full-screen video too), bars and cutout included. */
     private fun screen(): android.graphics.Rect {
-        if (Build.VERSION.SDK_INT >= 30) {
-            try { return android.graphics.Rect(wm.maximumWindowMetrics.bounds) } catch (_: Exception) {}
-        }
-        val m = android.util.DisplayMetrics()
-        @Suppress("DEPRECATION") wm.defaultDisplay.getRealMetrics(m)
-        return android.graphics.Rect(0, 0, m.widthPixels, m.heightPixels)
+        // Read from the display itself: a background service's own window metrics can stay
+        // portrait while a video is turned sideways, which pushed the panel off center (1.61).
+        val pt = android.graphics.Point()
+        @Suppress("DEPRECATION") wm.defaultDisplay.getRealSize(pt)
+        return android.graphics.Rect(0, 0, pt.x, pt.y)
     }
 
     /**
@@ -398,10 +397,7 @@ class VolumeService : AccessibilityService() {
                 WindowManager.LayoutParams.FLAG_DIM_BEHIND,
             PixelFormat.TRANSLUCENT
         ).apply {
-            // Exactly the screen's size, so the bars are centered in it.
-            width = scr.width()
-            height = scr.height()
-            gravity = Gravity.TOP or Gravity.START
+            // Fills the whole screen whichever way it is turned; the bars are centered inside it.
             fullScreen(this)
             dimAmount = 0f
             if (Build.VERSION.SDK_INT >= 31) {
