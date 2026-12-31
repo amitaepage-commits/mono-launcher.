@@ -4,9 +4,12 @@ import android.accessibilityservice.AccessibilityService
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.KeyguardManager
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -19,6 +22,7 @@ import android.media.session.MediaSessionManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.view.Gravity
 import android.view.KeyEvent
@@ -54,6 +58,13 @@ class SocialGuard(private val svc: AccessibilityService) {
     private val nm = svc.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
     private val am = svc.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val h = Handler(Looper.getMainLooper())
+    private val power = svc.getSystemService(Context.POWER_SERVICE) as PowerManager
+    private val keyguard = svc.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+
+    /** Screen off, on or unlocked: the clock stops or starts again right away. */
+    private val screen = object : BroadcastReceiver() {
+        override fun onReceive(c: Context, i: Intent) { tick() }
+    }
     private val prefs get() = Mono.prefs(svc)
     private val grace = 5 * 60_000L
     private val LEFT = Mono.LEFT
@@ -94,11 +105,21 @@ class SocialGuard(private val svc: AccessibilityService) {
         }
         if (closed > 0) e.putLong(CLOSED, closed)
         e.apply()
+        try {
+            val f = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_USER_PRESENT)
+            }
+            if (Build.VERSION.SDK_INT >= 33) svc.registerReceiver(screen, f, Context.RECEIVER_EXPORTED)
+            else svc.registerReceiver(screen, f)
+        } catch (_: Exception) {}
         tick()
     }
 
     fun destroy() {
         commit()
+        try { svc.unregisterReceiver(screen) } catch (_: Exception) {}
         h.removeCallbacksAndMessages(null)
         for (v in listOf(prompt, card, timeUp)) v?.let { try { wm.removeView(it) } catch (_: Exception) {} }
         prompt = null; promptPkg = null; card = null; timeUp = null
@@ -216,6 +237,9 @@ class SocialGuard(private val svc: AccessibilityService) {
     // ---------- Counting time in the app ----------
 
     private fun currentActive(): String? {
+        // With the screen off or locked nothing is in view, even if the app is still "on top".
+        // Before 1.63 the time kept running here (reported Dec 31).
+        if (!power.isInteractive || keyguard.isKeyguardLocked) return null
         val f = fg
         if (f != null && Mono.isSocial(f)) return f
         val p = pip
