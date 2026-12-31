@@ -265,7 +265,8 @@ class StatsActivity : Activity() {
         side.addView(ui.tv("goal ${Mono.dur(goal.toLong())}", 13f, ui.dim, ui.light))
         top.addView(side)
         col.addView(top, lp(top = 12))
-        if (Mono.roastOn(this) && grade != "–") col.addView(ui.tv(Mono.gradeRoast(grade), 14f, ui.gray, ui.semi), lp(top = 6))
+        val roast = if (Mono.roastOn(this) && grade != "–") Mono.gradeRoast(grade) else ""
+        if (roast.isNotEmpty()) col.addView(ui.tv(roast, 14f, ui.gray, ui.semi), lp(top = 6))
     }
 
     // ---------- Week ----------

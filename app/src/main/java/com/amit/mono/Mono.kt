@@ -260,7 +260,7 @@ object Mono {
         "B" -> "the feed is winning, but barely."
         "C+" -> "mid. like your For You page."
         "C" -> "your screen time has screen time."
-        "D" -> "your thumb has a six pack."
+        "D" -> ""
         else -> "I am a zero"
     }
 
