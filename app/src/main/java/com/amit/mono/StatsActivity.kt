@@ -282,13 +282,15 @@ class StatsActivity : Activity() {
         col.addView(streakTv, lp(top = 10))
         Thread {
             val n = streak(this)
+            val ended = if (n == 0) endedStreak(this) else 0
             runOnUiThread {
-                streakTv.text = when (n) {
-                    0 -> "No streak yet. Stay under your goal today to start one."
-                    1 -> "1 day in a row under your goal"
-                    else -> "$n days in a row under your goal"
+                streakTv.text = when {
+                    n == 1 -> "1 day in a row under your goal"
+                    n > 1 -> "$n days in a row under your goal"
+                    ended >= 2 -> "Streak ended at $ended days. Start again today."
+                    else -> "No streak yet. Stay under your goal today to start one."
                 }
-                streakTv.setTextColor(if (n > 0) ui.white else ui.dim)
+                streakTv.setTextColor(if (n > 0) ui.white else if (ended >= 2) ui.gray else ui.dim)
             }
         }.start()
 
@@ -762,16 +764,37 @@ class StatsActivity : Activity() {
                 if (first[0] in 1..d.start) e.putLong("dw_${d.start}", d.weighted)
             }
             e.apply()
+            return runUnder(ctx, Mono.addDays(today, -1), goal)
+        }
+
+        /** A finished day's weighted time, or -1 if Mono doesn't know it. */
+        private fun dayWeighted(ctx: Context, day: Long): Long {
+            val w = Mono.prefs(ctx).getLong("dw_$day", -1)
+            return if (w >= 0) w else History.get(ctx, day)?.weighted ?: -1
+        }
+
+        /** Days in a row under [goal], counted back from [from]. */
+        private fun runUnder(ctx: Context, from: Long, goal: Long): Int {
             var count = 0
-            var day = Mono.addDays(today, -1)
+            var day = from
             for (i in 0 until 365) {
-                var w = p.getLong("dw_$day", -1)
-                if (w < 0) w = History.get(ctx, day)?.weighted ?: -1
+                val w = dayWeighted(ctx, day)
                 if (w < 0 || w > goal) break
                 count++
                 day = Mono.addDays(day, -1)
             }
             return count
+        }
+
+        /**
+         * If yesterday broke a streak, how long that streak was; otherwise 0.
+         * Call after [streak], which saves the finished days this reads.
+         */
+        fun endedStreak(ctx: Context): Int {
+            val goal = Mono.goalMin(ctx) * 60_000L
+            val yesterday = Mono.addDays(Mono.startOfDay(System.currentTimeMillis()), -1)
+            if (dayWeighted(ctx, yesterday) <= goal) return 0
+            return runUnder(ctx, Mono.addDays(yesterday, -1), goal)
         }
 
         fun loadRange(ctx: Context, start: Long, n: Int, firstEvent: LongArray? = null): List<Day> {
