@@ -47,6 +47,15 @@ import kotlin.math.roundToInt
 class VolumeService : AccessibilityService() {
 
     private val media = AudioManager.STREAM_MUSIC
+
+    /** In a phone or app call the keys change the call's volume; otherwise the media volume. */
+    private fun inCall(): Boolean {
+        val m = am.mode
+        return m == AudioManager.MODE_IN_CALL || m == AudioManager.MODE_IN_COMMUNICATION
+    }
+    private val keyStream get() = if (inCall()) AudioManager.STREAM_VOICE_CALL else media
+    /** The stream the open panel was built for. */
+    private var panelStream = media
     private val allStreams = linkedMapOf(
         AudioManager.STREAM_SYSTEM to "SYSTEM",
         AudioManager.STREAM_NOTIFICATION to "NOTIF",
@@ -166,10 +175,9 @@ class VolumeService : AccessibilityService() {
     override fun onKeyEvent(event: KeyEvent): Boolean {
         val code = event.keyCode
         if (code != KeyEvent.KEYCODE_VOLUME_UP && code != KeyEvent.KEYCODE_VOLUME_DOWN) return false
-        val mode = am.mode
-        if (mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION ||
-            mode == AudioManager.MODE_RINGTONE
-        ) return false
+        // While it rings, the keys silence the ringtone: that stays Android's.
+        // In a call Mono shows its own bar for the call's volume (before 1.63 Android's bar showed).
+        if (am.mode == AudioManager.MODE_RINGTONE) return false
         val dir = if (code == KeyEvent.KEYCODE_VOLUME_UP) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
         when (event.action) {
             KeyEvent.ACTION_DOWN -> {
@@ -204,7 +212,7 @@ class VolumeService : AccessibilityService() {
     }
 
     private fun step(dir: Int) {
-        am.adjustStreamVolume(media, dir, 0)
+        am.adjustStreamVolume(keyStream, dir, 0)
         show()
     }
 
@@ -224,7 +232,11 @@ class VolumeService : AccessibilityService() {
 
     private fun show() {
         handler.removeCallbacks(hide)
+        // A call started or ended while the panel was open: build it again for the other stream.
+        if (panel != null && panelStream != keyStream) removeWindow()
         if (panel == null) {
+            panelStream = keyStream
+            if (panelStream != media) expanded = false
             if (expanded) buildExpanded() else buildCompact()
         } else if (!expanded) {
             val anim = slideAnim
@@ -251,8 +263,9 @@ class VolumeService : AccessibilityService() {
                 if (e.action == MotionEvent.ACTION_OUTSIDE) { removePanel(); true } else false
             }
         }
-        val bar = Bar(this, media).apply { onTap = { expand() } }
-        bars[media] = bar
+        val stream = panelStream
+        val bar = Bar(this, stream).apply { onTap = { if (stream == media) expand() } }
+        bars[stream] = bar
         root.addView(bar, LinearLayout.LayoutParams(dp(38), dp(150)))
         compactRoot = bar
 
@@ -685,6 +698,7 @@ class VolumeService : AccessibilityService() {
             val min = minVol(stream); val max = am.getStreamMaxVolume(stream); val idx = am.getStreamVolume(stream)
             bar.target((idx - min).toFloat() / (max - min).coerceAtLeast(1))
             bar.text = if (stream == media) mediaText(idx, max) else
+                if (stream == AudioManager.STREAM_VOICE_CALL) "CALL\n${((idx - min) * 100 / (max - min).coerceAtLeast(1))}%" else
                 if (idx <= min) "MUTE" else "${dbfs(stream, idx, max, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER).roundToInt()}\ndB"
             bar.invalidate()
         }
