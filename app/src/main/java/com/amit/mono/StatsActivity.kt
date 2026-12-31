@@ -75,6 +75,8 @@ class StatsActivity : Activity() {
     private var chart: WeekChart? = null
     private var detail: LinearLayout? = null
     private var dayCard: LinearLayout? = null
+    private var monthSwipe: View? = null
+    private lateinit var backGestures: GestureDetector
 
     private val match = ViewGroup.LayoutParams.MATCH_PARENT
     private val wrap = ViewGroup.LayoutParams.WRAP_CONTENT
@@ -98,6 +100,32 @@ class StatsActivity : Activity() {
         }
         scroll.addView(col, FrameLayout.LayoutParams(match, wrap))
         setContentView(scroll)
+
+        // Swipe right goes back to the home screen, except on the month calendar, where it changes month.
+        backGestures = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onFling(e1: MotionEvent?, e2: MotionEvent, vx: Float, vy: Float): Boolean {
+                if (e1 == null) return false
+                val dx = e2.x - e1.x
+                if (dx < ui.dp(60) || vx < 400 || abs(dx) < abs(e2.y - e1.y) * 1.5f) return false
+                monthSwipe?.let { v ->
+                    val box = android.graphics.Rect()
+                    if (v.isShown && v.getGlobalVisibleRect(box) && box.contains(e1.rawX.toInt(), e1.rawY.toInt())) return false
+                }
+                finish()
+                return true
+            }
+        })
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (::backGestures.isInitialized) backGestures.onTouchEvent(ev)
+        return super.dispatchTouchEvent(ev)
+    }
+
+    @Suppress("DEPRECATION")
+    override fun finish() {
+        super.finish()
+        overridePendingTransition(R.anim.slide_in_left, R.anim.slide_out_right)
     }
 
     override fun onResume() {
@@ -152,6 +180,7 @@ class StatsActivity : Activity() {
 
     private fun render() {
         col.removeAllViews()
+        monthSwipe = null
         val head = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -522,6 +551,7 @@ class StatsActivity : Activity() {
         }
         val grid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         swipe.addView(grid, FrameLayout.LayoutParams(match, wrap))
+        monthSwipe = swipe
         col.addView(swipe, lp(top = 8))
 
         // Weekday letters
@@ -617,70 +647,76 @@ class StatsActivity : Activity() {
         }
         col.addView(sw, lp(top = 18))
 
-        // The last 12 months or 52 weeks that have days.
-        val sets = ArrayList<List<History.Rec>>()
+        // Fixed slots, oldest first, so a new user sees the year waiting to be filled:
+        // always 12 months, and at least 12 weeks (up to 52 once there is more history).
+        val slots = ArrayList<List<History.Rec>>()
         val labels = ArrayList<String>()
+        val letter = SimpleDateFormat("MMM", Locale.ENGLISH)
         if (!yearWeeks) {
             for (k in 11 downTo 0) {
                 val s = monthStart(k)
                 val e = monthStart(k - 1)
-                val d = all.filter { it.day in s until e }
-                if (d.isNotEmpty()) {
-                    sets += d
-                    labels += SimpleDateFormat("MMM", Locale.ENGLISH).format(Date(s)).uppercase(Locale.ENGLISH).take(1)
-                }
+                slots += all.filter { it.day in s until e }
+                labels += letter.format(Date(s)).uppercase(Locale.ENGLISH).take(1)
             }
         } else {
             val ws = weekStart(System.currentTimeMillis())
-            for (k in 51 downTo 0) {
+            val first = all.minOfOrNull { it.day } ?: ws
+            val back = (((ws - weekStart(first)) / (7 * 86_400_000L)).toInt() + 1).coerceIn(12, 52)
+            for (k in back - 1 downTo 0) {
                 val s = Mono.addDays(ws, -7 * k)
                 val e = Mono.addDays(s, 7)
-                val d = all.filter { it.day in s until e }
-                if (d.isNotEmpty()) { sets += d; labels += "" }
+                slots += all.filter { it.day in s until e }
+                // Month letter under the week that holds the 1st.
+                val c = Calendar.getInstance().apply { timeInMillis = s }
+                var l = ""
+                for (d in 0 until 7) {
+                    if (c.get(Calendar.DAY_OF_MONTH) == 1) l = letter.format(c.time).uppercase(Locale.ENGLISH).take(1)
+                    c.add(Calendar.DAY_OF_YEAR, 1)
+                }
+                labels += l
             }
         }
         val unit = if (yearWeeks) "week" else "month"
-        if (sets.size < 2) {
+        val avgs = slots.map { s -> if (s.isEmpty()) null else s.sumOf { it.total }.toDouble() / s.size / 60_000.0 }
+        val pts = avgs.withIndex().filter { it.value != null }.map { it.index to it.value!! }
+        if (pts.size < 2) {
             col.addView(ui.tv("After two ${unit}s with Mono you'll see your trend here.", 14f, ui.gray, ui.light)
-                .apply { setLineSpacing(0f, 1.3f) }, lp(top = 24))
-            if (sets.size == 1) yearBars(sets, labels)
-            return
+                .apply { setLineSpacing(0f, 1.3f) }, lp(top = 22))
+        } else {
+            // Trend: least squares over the filled slots, in minutes per slot.
+            val n = pts.size
+            val sx = pts.sumOf { it.first }.toDouble()
+            val sy = pts.sumOf { it.second }
+            val sxy = pts.sumOf { it.first * it.second }
+            val sxx = pts.sumOf { it.first * it.first }.toDouble()
+            val k = (n * sxy - sx * sy) / (n * sxx - sx * sx)
+            val per = abs(k).roundToInt()
+            // Two points are a change, not yet a trend: say it against the last one.
+            val every = if (n == 2) "than last $unit" else "every $unit"
+            val (arrow, text, color) = when {
+                per == 0 -> Triple("→", if (n == 2) "About the same as last $unit" else "Steady: about the same every $unit", ui.gray)
+                k < 0 -> Triple("↘", "Improving: ${per}m less a day $every", green)
+                else -> Triple("↗", "Getting worse: ${per}m more a day $every", red)
+            }
+            val tr = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            tr.addView(ui.tv(arrow, 26f, color).apply { setPadding(0, 0, ui.dp(10), 0) })
+            val txt = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            txt.addView(ui.tv(text, 15f, color, ui.semi))
+            txt.addView(ui.tv("${Mono.dur((pts.first().second * 60_000).toLong())} to ${Mono.dur((pts.last().second * 60_000).toLong())} a day", 12f, ui.gray, ui.light))
+            tr.addView(txt)
+            col.addView(tr, lp(top = 22))
         }
-        val avgs = sets.map { s -> s.sumOf { it.total }.toDouble() / s.size / 60_000.0 }
-        // Trend: least squares over the bars, in minutes per bar.
-        val n = avgs.size
-        val sx = (0 until n).sum().toDouble()
-        val sy = avgs.sum()
-        val sxy = avgs.withIndex().sumOf { it.index * it.value }
-        val sxx = (0 until n).sumOf { it * it }.toDouble()
-        val k = (n * sxy - sx * sy) / (n * sxx - sx * sx)
-        val per = abs(k).roundToInt()
-        val (arrow, text, color) = when {
-            per == 0 -> Triple("→", "Steady: about the same every $unit", ui.gray)
-            k < 0 -> Triple("↘", "Improving: ${per}m less a day every $unit", green)
-            else -> Triple("↗", "Getting worse: ${per}m more a day every $unit", red)
-        }
-        val tr = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        tr.addView(ui.tv(arrow, 26f, color).apply { setPadding(0, 0, ui.dp(10), 0) })
-        val txt = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        txt.addView(ui.tv(text, 15f, color, ui.semi))
-        txt.addView(ui.tv("${Mono.dur((avgs.first() * 60_000).toLong())} to ${Mono.dur((avgs.last() * 60_000).toLong())} a day", 12f, ui.gray, ui.light))
-        tr.addView(txt)
-        col.addView(tr, lp(top = 22))
-        yearBars(sets, labels)
-    }
-
-    private fun yearBars(sets: List<List<History.Rec>>, labels: List<String>) {
         val c = YearChart(this).apply {
-            values = sets.map { s -> s.sumOf { it.total }.toDouble() / s.size / 60_000.0 }
-            colors = sets.map { s -> Mono.gradeColor(Mono.grade(s.sumOf { it.weighted }.toDouble() / s.size / goal)) }
+            values = avgs
+            colors = slots.map { s -> if (s.isEmpty()) 0 else Mono.gradeColor(Mono.grade(s.sumOf { it.weighted }.toDouble() / s.size / goal)) }
             this.labels = labels
-            thin = yearWeeks
+            thin = slots.size > 20
         }
-        col.addView(c, LinearLayout.LayoutParams(match, ui.dp(190)).apply { topMargin = ui.dp(16) })
+        col.addView(c, LinearLayout.LayoutParams(match, ui.dp(200)).apply { topMargin = ui.dp(18) })
     }
 
     private fun label(pkg: String): String = try {
@@ -963,11 +999,12 @@ class HourChart(ctx: Context) : View(ctx) {
 }
 
 /**
- * The year: one bar per month or week in its grade's color, a sharp line joining the bar tops,
- * and an axis that starts just under the lowest bar so the change is easy to see.
+ * The year: a fixed row of slots (12 months, or weeks), each filled slot a bar in its grade's color,
+ * empty slots as faint tracks. A sharp line joins the bar tops. The axis starts below the lowest bar
+ * so change is easy to see, but always spans at least an hour and a half, so one or two bars stay calm.
  */
 class YearChart(ctx: Context) : View(ctx) {
-    var values: List<Double> = emptyList()
+    var values: List<Double?> = emptyList()
     var colors: List<Int> = emptyList()
     var labels: List<String> = emptyList()
     var thin = false
@@ -980,6 +1017,7 @@ class YearChart(ctx: Context) : View(ctx) {
         strokeJoin = Paint.Join.MITER
         strokeCap = Paint.Cap.BUTT
     }
+    private val hair = Paint().apply { color = Color.rgb(34, 34, 34) }
     private val txt = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         typeface = ctx.resources.getFont(R.font.assistant_bold)
     }
@@ -992,48 +1030,62 @@ class YearChart(ctx: Context) : View(ctx) {
     }
 
     override fun onDraw(canvas: Canvas) {
-        if (values.isEmpty()) return
+        val n = values.size
+        if (n == 0) return
         val axisW = 40 * d
-        val labelH = 18 * d
+        val labelH = 20 * d
         val topPad = 8 * d
         val w = width - axisW
         val h = height - labelH
-        val lo = values.minOrNull() ?: 0.0
-        val hi = values.maxOrNull() ?: 0.0
-        val pad = max(10.0, (hi - lo) * 0.15)
-        val mn = max(0.0, floor((lo - pad) / 10) * 10)
-        val mx = ceil((hi + pad / 2) / 10) * 10
-        val span = (mx - mn).coerceAtLeast(1.0)
-        val n = values.size
+        val real = values.filterNotNull()
+        val lo = real.minOrNull() ?: 0.0
+        val hi = real.maxOrNull() ?: 60.0
+        val pad = max(30.0, (hi - lo) * 0.25)
+        var mn = max(0.0, floor((lo - pad) / 30) * 30)
+        var mx = ceil((hi + pad / 2) / 30) * 30
+        if (mx - mn < 90) { val c = (mx + mn) / 2; mn = max(0.0, floor((c - 45) / 30) * 30); mx = mn + 90 }
+        val span = mx - mn
         val cw = w / n
-        val gap = if (thin) 1.5f * d else 6 * d
+        val gap = if (thin) 2f * d else min(8 * d, cw * 0.28f)
         fun y(v: Double) = (h - (v - mn) / span * (h - topPad)).toFloat()
+
+        // Hairlines at the top and bottom of the axis.
+        canvas.drawRect(0f, topPad, w, topPad + d, hair)
+        canvas.drawRect(0f, h - d, w, h, hair)
         for (i in 0 until n) {
+            val l = i * cw + gap / 2
+            val rr = (i + 1) * cw - gap / 2
+            p.color = Color.rgb(20, 20, 20) // empty track
+            r.set(l, topPad, rr, h)
+            canvas.drawRoundRect(r, 3 * d, 3 * d, p)
+            val v = values[i] ?: continue
             p.color = colors.getOrElse(i) { Color.GRAY }
-            r.set(i * cw + gap / 2, y(values[i]), (i + 1) * cw - gap / 2, h)
-            canvas.drawRoundRect(r, 2 * d, 2 * d, p)
+            r.set(l, y(v), rr, h)
+            canvas.drawRoundRect(r, 3 * d, 3 * d, p)
         }
-        if (n > 1) {
+        if (real.size > 1) {
             path.reset()
+            var started = false
             for (i in 0 until n) {
+                val v = values[i] ?: continue
                 val x = i * cw + cw / 2
-                val yy = y(values[i]) - 4 * d
-                if (i == 0) path.moveTo(x, yy) else path.lineTo(x, yy)
+                val yy = y(v) - 4 * d
+                if (!started) { path.moveTo(x, yy); started = true } else path.lineTo(x, yy)
             }
             line.strokeWidth = 1.5f * d
             canvas.drawPath(path, line)
         }
-        // Min and max on the side, so it's clear the bars don't start at zero.
         txt.textSize = 10 * sd
         txt.textAlign = Paint.Align.LEFT
         txt.color = Color.rgb(106, 106, 106)
         canvas.drawText(dur(mx), w + 6 * d, topPad + 8 * sd, txt)
         canvas.drawText(dur(mn), w + 6 * d, h, txt)
-        txt.color = Color.rgb(138, 138, 138)
         txt.textAlign = Paint.Align.CENTER
         for (i in 0 until n) {
             val l = labels.getOrElse(i) { "" }
-            if (l.isNotEmpty()) canvas.drawText(l, i * cw + cw / 2, height - 3 * d, txt)
+            if (l.isEmpty()) continue
+            txt.color = if (values[i] != null) Color.rgb(170, 170, 170) else Color.rgb(70, 70, 70)
+            canvas.drawText(l, i * cw + cw / 2, height - 4 * d, txt)
         }
     }
 }

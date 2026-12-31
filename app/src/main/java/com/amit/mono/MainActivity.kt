@@ -193,7 +193,7 @@ class MainActivity : Activity() {
             typeface = appFont
             letterSpacing = 0.08f
             visibility = View.GONE
-            setOnClickListener { startActivity(Intent(this@MainActivity, StatsActivity::class.java)) }
+            setOnClickListener { openStats() }
         }
         favBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         quote = tv("", 15f, Color.rgb(95, 95, 95)).apply {
@@ -285,9 +285,9 @@ class MainActivity : Activity() {
                 val dx = e2.x - e1.x
                 val dy = e2.y - e1.y
                 if (abs(dx) > abs(dy)) {
-                    if (abs(dx) < dp(80) || abs(vx) < 600) return false
+                    if (abs(dx) < dp(60) || abs(vx) < 400) return false
                     if (dx > 0) { if (prefs.getBoolean("swipe_camera", true)) openCamera() }
-                    else startActivity(Intent(this@MainActivity, StatsActivity::class.java))
+                    else openStats()
                     return true
                 }
                 if (abs(dy) < dp(80) || abs(vy) < 600) return false
@@ -379,6 +379,13 @@ class MainActivity : Activity() {
             if (i == null) continue
             try { startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); return } catch (_: Exception) {}
         }
+    }
+
+    /** Stats slides in from the right, like a page next to the home screen. */
+    @Suppress("DEPRECATION")
+    private fun openStats() {
+        startActivity(Intent(this, StatsActivity::class.java))
+        overridePendingTransition(R.anim.slide_in_right, R.anim.slide_out_left)
     }
 
     private fun openCamera() {
