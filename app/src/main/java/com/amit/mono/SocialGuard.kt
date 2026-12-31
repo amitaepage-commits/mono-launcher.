@@ -12,6 +12,8 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.session.MediaSessionManager
 import android.os.Build
@@ -413,13 +415,47 @@ class SocialGuard(private val svc: AccessibilityService) {
         return if (id > 0) svc.resources.getDimensionPixelSize(id) else 0
     }
 
+    /**
+     * Covers the whole screen, status bar and navigation bar areas included, so no touch
+     * reaches the app behind (before, the bars' strips were left open and touches leaked through).
+     */
     private fun overlayLp() = WindowManager.LayoutParams(
         WindowManager.LayoutParams.MATCH_PARENT,
         WindowManager.LayoutParams.MATCH_PARENT,
         WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
         WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
         PixelFormat.TRANSLUCENT
-    )
+    ).apply {
+        if (Build.VERSION.SDK_INT >= 30) {
+            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            fitInsetsTypes = 0
+        } else {
+            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
+    }
+
+    // While the pause is up, Mono holds the audio, so a video behind it stops. Apps like YouTube
+    // carry on by themselves when Mono lets go after a time is picked.
+    private var focus: AudioFocusRequest? = null
+
+    private fun holdAudio() {
+        if (focus != null) return
+        try {
+            val r = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                .setAudioAttributes(AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build())
+                .setOnAudioFocusChangeListener { }
+                .build()
+            if (am.requestAudioFocus(r) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) focus = r
+        } catch (_: Exception) {}
+    }
+
+    private fun releaseAudio() {
+        val r = focus ?: return
+        focus = null
+        try { am.abandonAudioFocusRequest(r) } catch (_: Exception) {}
+    }
 
     private fun sheetView(): LinearLayout = LinearLayout(svc).apply {
         orientation = LinearLayout.VERTICAL
@@ -461,6 +497,10 @@ class SocialGuard(private val svc: AccessibilityService) {
         val gate = opens >= Mono.FREE_OPENS
         History.bump(svc, History.PAUSE)
         val root = backRoot { neverMind() }
+        // Every touch stops here; nothing behind the pause can be used.
+        root.isClickable = true
+        root.isFocusable = true
+        holdAudio()
         val dimView = View(svc).apply {
             setBackgroundColor(Color.BLACK)
             alpha = 0f
@@ -532,7 +572,7 @@ class SocialGuard(private val svc: AccessibilityService) {
         sheet.addView(never, matchLp(8))
         root.addView(sheet, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
 
-        try { wm.addView(root, overlayLp()) } catch (_: Exception) { promptPkg = null; return }
+        try { wm.addView(root, overlayLp()) } catch (_: Exception) { promptPkg = null; releaseAudio(); return }
         prompt = root
         root.tag = arrayOf(dimView, sheet)
 
@@ -592,6 +632,7 @@ class SocialGuard(private val svc: AccessibilityService) {
     }
 
     private fun dismissPrompt(animate: Boolean) {
+        releaseAudio()
         val root = prompt ?: return
         prompt = null
         promptPkg = null
